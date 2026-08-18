@@ -12,6 +12,7 @@ import {
   uploadSheet,
 } from '../api/client.js';
 import { useMaistroStore } from '../store.js';
+import { getInstrument } from '../constants/instruments.js';
 
 let micContext = null;
 let micStream = null;
@@ -20,6 +21,7 @@ let source = null;
 let activeSocket = null;
 let clickContext = null;
 let practiceClockGeneration = 0;
+
 const practiceTimerIds = new Set();
 const scheduledClickNodes = new Set();
 
@@ -53,16 +55,22 @@ function playClick(accent = false, scheduledTime = null) {
   const gain = clickContext.createGain();
 
   oscillator.type = 'sine';
+
   oscillator.frequency.setValueAtTime(
     accent ? 1200 : 850,
     startTime,
   );
 
-  gain.gain.setValueAtTime(0.0001, startTime);
+  gain.gain.setValueAtTime(
+    0.0001,
+    startTime,
+  );
+
   gain.gain.exponentialRampToValueAtTime(
     0.35,
     startTime + 0.01,
   );
+
   gain.gain.exponentialRampToValueAtTime(
     0.0001,
     startTime + 0.11,
@@ -82,42 +90,66 @@ function playClick(accent = false, scheduledTime = null) {
 }
 
 async function prepareMicPermission() {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: false,
-      noiseSuppression: false,
-      autoGainControl: false,
-      channelCount: 1,
-    },
-  });
+  const stream =
+    await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1,
+      },
+    });
 
-  stream.getTracks().forEach((track) => track.stop());
+  stream
+    .getTracks()
+    .forEach((track) => track.stop());
 }
 
 async function startBrowserMic(ws) {
-  micStream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: false,
-      noiseSuppression: false,
-      autoGainControl: false,
-      channelCount: 1,
-    },
+  micStream =
+    await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1,
+      },
+    });
+
+  micContext = new AudioContext({
+    latencyHint: 'interactive',
   });
 
-  micContext = new AudioContext({ latencyHint: 'interactive' });
-  source = micContext.createMediaStreamSource(micStream);
-  processor = micContext.createScriptProcessor(2048, 1, 1);
+  source =
+    micContext.createMediaStreamSource(
+      micStream,
+    );
+
+  processor =
+    micContext.createScriptProcessor(
+      2048,
+      1,
+      1,
+    );
 
   processor.onaudioprocess = (event) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (
+      !ws ||
+      ws.readyState !== WebSocket.OPEN
+    ) {
+      return;
+    }
 
-    const input = event.inputBuffer.getChannelData(0);
+    const input =
+      event.inputBuffer.getChannelData(0);
 
-    ws.send(JSON.stringify({
-      type: 'audio_frame',
-      sample_rate: micContext.sampleRate,
-      audio: Array.from(input),
-    }));
+    ws.send(
+      JSON.stringify({
+        type: 'audio_frame',
+        sample_rate: micContext.sampleRate,
+        audio: Array.from(input),
+      }),
+    );
   };
 
   source.connect(processor);
@@ -125,10 +157,23 @@ async function startBrowserMic(ws) {
 }
 
 function stopBrowserMic() {
-  if (processor) processor.disconnect();
-  if (source) source.disconnect();
-  if (micStream) micStream.getTracks().forEach((track) => track.stop());
-  if (micContext) micContext.close();
+  if (processor) {
+    processor.disconnect();
+  }
+
+  if (source) {
+    source.disconnect();
+  }
+
+  if (micStream) {
+    micStream
+      .getTracks()
+      .forEach((track) => track.stop());
+  }
+
+  if (micContext) {
+    micContext.close();
+  }
 
   micContext = null;
   micStream = null;
@@ -145,18 +190,25 @@ function stopMetronomeLoop() {
 
   practiceTimerIds.clear();
 
-  scheduledClickNodes.forEach((oscillator) => {
-    try {
-      oscillator.stop();
-    } catch {
-      // The oscillator may already have ended.
-    }
-  });
+  scheduledClickNodes.forEach(
+    (oscillator) => {
+      try {
+        oscillator.stop();
+      } catch {
+        // Oscillator may already have ended.
+      }
+    },
+  );
 
   scheduledClickNodes.clear();
 }
 
-function StepBadge({ number, label, active, done }) {
+function StepBadge({
+  number,
+  label,
+  active,
+  done,
+}) {
   return (
     <div
       className={`flex items-center gap-2 rounded-full px-3 py-1 text-xs font-semibold ${active
@@ -173,10 +225,19 @@ function StepBadge({ number, label, active, done }) {
 }
 
 export default function Controls() {
+  const [selectedFile, setSelectedFile] =
+    useState(null);
+
   const inputRef = useRef(null);
-  const [tempoConfirmed, setTempoConfirmed] = useState(false);
-  const [countInBusy, setCountInBusy] = useState(false);
-  const [countInNumber, setCountInNumber] = useState(null);
+
+  const [tempoConfirmed, setTempoConfirmed] =
+    useState(false);
+
+  const [countInBusy, setCountInBusy] =
+    useState(false);
+
+  const [countInNumber, setCountInNumber] =
+    useState(null);
 
   const {
     sheet,
@@ -188,6 +249,7 @@ export default function Controls() {
     practiceBusy,
     audioSource,
     stats,
+    instrument,
     setTempo,
     setEnableMetronome,
     setEnableFeedback,
@@ -204,15 +266,24 @@ export default function Controls() {
   } = useMaistroStore();
 
   const scoreTimeline = useMemo(
-    () => buildScoreTimeline(sheet?.musicxml),
+    () =>
+      buildScoreTimeline(
+        sheet?.musicxml,
+      ),
     [sheet?.musicxml],
+  );
+
+  const selectedInstrument = useMemo(
+    () => getInstrument(instrument),
+    [instrument],
   );
 
   const timeSignature = {
     beats: scoreTimeline.beatsPerMeasure,
     beatType: scoreTimeline.beatType,
     label: scoreTimeline.timeSignature,
-    detected: scoreTimeline.totalMeasures > 0,
+    detected:
+      scoreTimeline.totalMeasures > 0,
   };
 
   useEffect(() => {
@@ -227,7 +298,8 @@ export default function Controls() {
       stopBrowserMic();
 
       if (
-        activeSocket?.readyState === WebSocket.OPEN
+        activeSocket?.readyState ===
+        WebSocket.OPEN
       ) {
         activeSocket.close();
       }
@@ -235,21 +307,53 @@ export default function Controls() {
   }, []);
 
   async function onUpload() {
-    const file = inputRef.current?.files?.[0];
+    const file =
+      inputRef.current?.files?.[0];
 
-    if (!file) {
-      setError('Choose a PNG or JPG sheet image first.');
+    if (!instrument) {
+      setError(
+        'No instrument selected. Please return to instrument setup.',
+      );
       return;
     }
 
-    const allowedTypes = ['image/png', 'image/jpeg'];
-    const allowedExtensions = ['.png', '.jpg', '.jpeg'];
-    const filename = file.name.toLowerCase();
-    const hasAllowedExtension = allowedExtensions.some((ext) => filename.endsWith(ext));
+    if (!file) {
+      setError(
+        'Choose a PNG or JPG music sheet first.',
+      );
+      return;
+    }
 
-    if (!allowedTypes.includes(file.type) || !hasAllowedExtension) {
-      setError('Invalid file. Please upload a PNG or JPG image only.');
+    const allowedTypes = [
+      'image/png',
+      'image/jpeg',
+    ];
+
+    const allowedExtensions = [
+      '.png',
+      '.jpg',
+      '.jpeg',
+    ];
+
+    const filename =
+      file.name.toLowerCase();
+
+    const hasAllowedExtension =
+      allowedExtensions.some((ext) =>
+        filename.endsWith(ext),
+      );
+
+    if (
+      !allowedTypes.includes(file.type) ||
+      !hasAllowedExtension
+    ) {
+      setError(
+        'Invalid file. Please upload a PNG or JPG image only.',
+      );
+
       inputRef.current.value = '';
+      setSelectedFile(null);
+
       return;
     }
 
@@ -257,53 +361,110 @@ export default function Controls() {
     setError('');
 
     try {
-      const uploaded = await uploadSheet(file);
+      const uploaded =
+        await uploadSheet(
+          file,
+          instrument,
+        );
+
       setSheet(uploaded);
       setTempoConfirmed(false);
     } catch (err) {
-      setError(err.response?.data?.detail?.message || err.response?.data?.detail || err.message);
+      setError(
+        err.response?.data?.detail?.message ||
+        err.response?.data?.detail ||
+        err.message,
+      );
     } finally {
       setUploadBusy(false);
     }
   }
 
   async function openBackendPracticeSession() {
-    const newSession = await startSession({
-      sheet_id: sheet.sheet_id,
-      tempo,
-      enable_metronome: enableMetronome,
-      enable_feedback: enableFeedback,
-    });
+    if (!instrument) {
+      throw new Error(
+        'No instrument selected.',
+      );
+    }
+
+    const newSession =
+      await startSession({
+        sheet_id: sheet.sheet_id,
+        tempo,
+        instrument,
+        enable_metronome:
+          enableMetronome,
+        enable_feedback:
+          enableFeedback,
+      });
 
     setSession(newSession);
 
-    const ws = openPracticeSocket(newSession.session_id);
+    const ws =
+      openPracticeSocket(
+        newSession.session_id,
+      );
+
     activeSocket = ws;
+
     setWsStatus('connecting');
 
     ws.onopen = async () => {
       setWsStatus('connected');
 
-      if (audioSource === 'browser') {
+      if (
+        audioSource === 'browser'
+      ) {
         await startBrowserMic(ws);
       }
     };
 
     ws.onmessage = (event) => {
-      const msg = JSON.parse(event.data);
+      let msg;
 
-      if (msg.type === 'pitch_update') setLatestPitch(msg);
-      if (msg.type === 'mistake') addMistake(msg);
-      if (msg.type === 'error') setError(msg.message || msg.code);
+      try {
+        msg = JSON.parse(
+          event.data,
+        );
+      } catch {
+        return;
+      }
+
+      if (
+        msg.type ===
+        'pitch_update'
+      ) {
+        setLatestPitch(msg);
+      }
+
+      if (
+        msg.type === 'mistake'
+      ) {
+        addMistake(msg);
+      }
+
+      if (
+        msg.type === 'error'
+      ) {
+        setError(
+          msg.message ||
+          msg.code,
+        );
+      }
     };
 
     ws.onclose = () => {
-      setWsStatus('disconnected');
+      setWsStatus(
+        'disconnected',
+      );
+
       stopBrowserMic();
     };
 
     ws.onerror = () => {
-      setError('WebSocket connection failed.');
+      setError(
+        'WebSocket connection failed.',
+      );
     };
 
     return newSession;
@@ -315,32 +476,49 @@ export default function Controls() {
     audioTime,
     generation,
   ) {
-    const delayMs = Math.max(
-      0,
-      (audioTime - clickContext.currentTime) * 1000,
-    );
-
-    const timerId = window.setTimeout(() => {
-      practiceTimerIds.delete(timerId);
-
-      if (generation !== practiceClockGeneration) {
-        return;
-      }
-
-      window.dispatchEvent(
-        new CustomEvent(eventName, {
-          detail,
-        }),
+    const delayMs =
+      Math.max(
+        0,
+        (audioTime -
+          clickContext.currentTime) *
+        1000,
       );
-    }, delayMs);
 
-    practiceTimerIds.add(timerId);
+    const timerId =
+      window.setTimeout(() => {
+        practiceTimerIds.delete(
+          timerId,
+        );
+
+        if (
+          generation !==
+          practiceClockGeneration
+        ) {
+          return;
+        }
+
+        window.dispatchEvent(
+          new CustomEvent(
+            eventName,
+            {
+              detail,
+            },
+          ),
+        );
+      }, delayMs);
+
+    practiceTimerIds.add(
+      timerId,
+    );
   }
 
   async function startMetronomeLoop() {
     stopMetronomeLoop();
 
-    if (scoreTimeline.totalBeats <= 0) {
+    if (
+      scoreTimeline.totalBeats <=
+      0
+    ) {
       throw new Error(
         'MAIstro could not calculate the score duration.',
       );
@@ -348,49 +526,74 @@ export default function Controls() {
 
     await ensureClickContext();
 
-    const generation = practiceClockGeneration;
-    const secondsPerBeat = 60 / tempo;
+    const generation =
+      practiceClockGeneration;
+
+    const secondsPerBeat =
+      60 / tempo;
+
     const leadInSeconds = 0.08;
 
     const startAudioTime =
-      clickContext.currentTime + leadInSeconds;
+      clickContext.currentTime +
+      leadInSeconds;
 
     const startPerformanceMs =
-      performance.now() + leadInSeconds * 1000;
+      performance.now() +
+      leadInSeconds * 1000;
 
-    const wholeBeatCount = Math.ceil(
-      scoreTimeline.totalBeats - 0.000001,
-    );
+    const wholeBeatCount =
+      Math.ceil(
+        scoreTimeline.totalBeats -
+        0.000001,
+      );
 
     for (
       let beatIndex = 0;
-      beatIndex < wholeBeatCount;
+      beatIndex <
+      wholeBeatCount;
       beatIndex += 1
     ) {
-      const scoreBeat = beatIndex;
+      const scoreBeat =
+        beatIndex;
 
-      const scoreState = getScoreStateAtBeat(
-        scoreTimeline,
-        scoreBeat,
-      );
+      const scoreState =
+        getScoreStateAtBeat(
+          scoreTimeline,
+          scoreBeat,
+        );
 
       const scheduledTime =
-        startAudioTime + scoreBeat * secondsPerBeat;
+        startAudioTime +
+        scoreBeat *
+        secondsPerBeat;
 
-      const accent = scoreState.beatInMeasure === 1;
+      const accent =
+        scoreState.beatInMeasure ===
+        1;
 
-      if (enableMetronome) {
-        playClick(accent, scheduledTime);
+      if (
+        enableMetronome
+      ) {
+        playClick(
+          accent,
+          scheduledTime,
+        );
       }
 
       schedulePracticeEvent(
         'maistro:beat',
         {
-          beatNumber: beatIndex + 1,
-          elapsedBeats: scoreBeat,
-          beatInMeasure: scoreState.beatInMeasure,
-          beatsPerMeasure: scoreState.beatsPerMeasure,
-          measureNumber: scoreState.measureNumber,
+          beatNumber:
+            beatIndex + 1,
+          elapsedBeats:
+            scoreBeat,
+          beatInMeasure:
+            scoreState.beatInMeasure,
+          beatsPerMeasure:
+            scoreState.beatsPerMeasure,
+          measureNumber:
+            scoreState.measureNumber,
           tempo,
         },
         scheduledTime,
@@ -400,12 +603,14 @@ export default function Controls() {
 
     const completionAudioTime =
       startAudioTime +
-      scoreTimeline.totalBeats * secondsPerBeat;
+      scoreTimeline.totalBeats *
+      secondsPerBeat;
 
     schedulePracticeEvent(
       'maistro:score-complete',
       {
-        totalBeats: scoreTimeline.totalBeats,
+        totalBeats:
+          scoreTimeline.totalBeats,
         tempo,
       },
       completionAudioTime,
@@ -415,21 +620,35 @@ export default function Controls() {
     return {
       startAudioTime,
       startPerformanceMs,
-      totalBeats: scoreTimeline.totalBeats,
+      totalBeats:
+        scoreTimeline.totalBeats,
       tempo,
-      beatType: scoreTimeline.beatType,
-      timeSignature: scoreTimeline.timeSignature,
+      beatType:
+        scoreTimeline.beatType,
+      timeSignature:
+        scoreTimeline.timeSignature,
     };
   }
 
   async function onStartWithCountIn() {
     if (!sheet?.sheet_id) {
-      setError('Upload and convert a beginner sheet first.');
+      setError(
+        'Upload and convert a music sheet first.',
+      );
+      return;
+    }
+
+    if (!instrument) {
+      setError(
+        'No instrument selected. Please return to instrument setup.',
+      );
       return;
     }
 
     if (!tempoConfirmed) {
-      setError('Confirm the tempo first before starting practice.');
+      setError(
+        'Confirm the tempo first before starting practice.',
+      );
       return;
     }
 
@@ -439,33 +658,54 @@ export default function Controls() {
     try {
       await ensureClickContext();
 
-      if (audioSource === 'browser') {
+      if (
+        audioSource === 'browser'
+      ) {
         await prepareMicPermission();
       }
 
       setCountInBusy(true);
 
-      const intervalMs = 60000 / tempo;
-      const countBeats = timeSignature.beats || 4;
+      const intervalMs =
+        60000 / tempo;
 
-      window.dispatchEvent(new CustomEvent('maistro:practice-reset'));
+      const countBeats =
+        timeSignature.beats ||
+        4;
 
-      for (let i = 1; i <= countBeats; i += 1) {
+      window.dispatchEvent(
+        new CustomEvent(
+          'maistro:practice-reset',
+        ),
+      );
+
+      for (
+        let i = 1;
+        i <= countBeats;
+        i += 1
+      ) {
         setCountInNumber(i);
+
         playClick(i === 1);
 
         window.dispatchEvent(
-          new CustomEvent('maistro:count-in', {
-            detail: {
-              count: i,
-              total: countBeats,
-              timeSignature: timeSignature.label,
-              tempo,
+          new CustomEvent(
+            'maistro:count-in',
+            {
+              detail: {
+                count: i,
+                total: countBeats,
+                timeSignature:
+                  timeSignature.label,
+                tempo,
+              },
             },
-          })
+          ),
         );
 
-        await sleep(intervalMs);
+        await sleep(
+          intervalMs,
+        );
       }
 
       setCountInNumber(null);
@@ -475,67 +715,130 @@ export default function Controls() {
 
       setPracticeBusy(true);
 
-      const practiceClock = await startMetronomeLoop();
+      const practiceClock =
+        await startMetronomeLoop();
 
       window.dispatchEvent(
-        new CustomEvent('maistro:practice-start', {
-          detail: practiceClock,
-        }),
+        new CustomEvent(
+          'maistro:practice-start',
+          {
+            detail:
+              practiceClock,
+          },
+        ),
       );
     } catch (err) {
       setCountInBusy(false);
       setPracticeBusy(false);
-      setError(err.response?.data?.detail || err.message);
+
+      setError(
+        err.response?.data
+          ?.detail ||
+        err.message,
+      );
     }
   }
 
   async function onEnd() {
-    if (!session?.session_id) return;
+    if (
+      !session?.session_id
+    ) {
+      return;
+    }
 
     setError('');
 
     try {
       stopMetronomeLoop();
-      window.dispatchEvent(new CustomEvent('maistro:practice-stop'));
 
-      if (activeSocket?.readyState === WebSocket.OPEN) {
-        activeSocket.send(JSON.stringify({ type: 'end' }));
+      window.dispatchEvent(
+        new CustomEvent(
+          'maistro:practice-stop',
+        ),
+      );
+
+      if (
+        activeSocket?.readyState ===
+        WebSocket.OPEN
+      ) {
+        activeSocket.send(
+          JSON.stringify({
+            type: 'end',
+          }),
+        );
+
         activeSocket.close();
       }
 
       stopBrowserMic();
 
-      const ended = await endSession(session.session_id);
-      const fullStats = await getStats(session.session_id);
+      const ended =
+        await endSession(
+          session.session_id,
+        );
 
-      setStats({ ...fullStats, ...ended });
+      const fullStats =
+        await getStats(
+          session.session_id,
+        );
+
+      setStats({
+        ...fullStats,
+        ...ended,
+      });
     } catch (err) {
-      setError(err.response?.data?.detail || err.message);
+      setError(
+        err.response?.data?.detail ||
+        err.message,
+      );
     } finally {
       setPracticeBusy(false);
-      setWsStatus('disconnected');
+      setWsStatus(
+        'disconnected',
+      );
     }
   }
 
   function onChangeSheet() {
-    if (practiceBusy || countInBusy) {
-      setError('End the current practice session before uploading another sheet.');
+    if (
+      practiceBusy ||
+      countInBusy
+    ) {
+      setError(
+        'End the current practice session before uploading another sheet.',
+      );
       return;
     }
 
     stopMetronomeLoop();
-    window.dispatchEvent(new CustomEvent('maistro:practice-reset'));
+
+    window.dispatchEvent(
+      new CustomEvent(
+        'maistro:practice-reset',
+      ),
+    );
 
     setTempoConfirmed(false);
     setSheet(null);
     setSession(null);
     setStats(null);
+    setSelectedFile(null);
+
+    if (inputRef.current) {
+      inputRef.current.value = '';
+    }
+
     resetPractice();
   }
 
   function onChangeTempo() {
-    if (practiceBusy || countInBusy) {
-      setError('End the current practice session before changing tempo.');
+    if (
+      practiceBusy ||
+      countInBusy
+    ) {
+      setError(
+        'End the current practice session before changing tempo.',
+      );
       return;
     }
 
@@ -543,68 +846,132 @@ export default function Controls() {
     setSession(null);
     setStats(null);
     resetPractice();
-    window.dispatchEvent(new CustomEvent('maistro:practice-reset'));
+
+    window.dispatchEvent(
+      new CustomEvent(
+        'maistro:practice-reset',
+      ),
+    );
   }
 
+  /*
+   * STEP 1
+   * Music Sheet
+   *
+   * Instrument selection is intentionally NOT here.
+   * The instrument was already selected before this screen.
+   */
   if (!sheet) {
     return (
       <section className="rounded-2xl bg-slate-900/80 p-5 shadow-lg">
-        <div className="mb-4 flex flex-wrap gap-2">
-          <StepBadge number="1" label="Upload" active />
-          <StepBadge number="2" label="Tempo" />
-          <StepBadge number="3" label="Practice" />
+        <div className="mb-5 flex flex-wrap gap-2">
+          <StepBadge
+            number="1"
+            label="Sheet"
+            active
+          />
+
+          <StepBadge
+            number="2"
+            label="Tempo"
+          />
+
+          <StepBadge
+            number="3"
+            label="Practice"
+          />
         </div>
 
-        <h2 className="mb-2 text-2xl font-semibold text-white">Upload Music Sheet</h2>
+        <div className="mb-5">
+          <h2 className="text-2xl font-semibold text-white">
+            Upload Music Sheet
+          </h2>
 
-        <p className="mb-4 text-sm text-slate-300">
-          Upload a clean beginner sheet image. MAIstro will preprocess it, send it to Audiveris,
-          and convert it into MusicXML.
-        </p>
+          {selectedInstrument && (
+            <p className="mt-1 text-sm text-slate-400">
+              {selectedInstrument.name}
+            </p>
+          )}
+        </div>
 
         <div className="rounded-xl border border-slate-700 p-4">
           <label className="mb-2 block text-sm font-medium text-slate-300">
-            PNG/JPG image only
+            PNG or JPG
           </label>
 
           <input
             ref={inputRef}
             type="file"
             accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+            onChange={(e) => {
+              setSelectedFile(
+                e.target.files?.[0] ||
+                null,
+              );
+
+              setError('');
+            }}
             className="mb-3 block w-full text-sm text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-500 file:px-3 file:py-2 file:text-white"
           />
 
+          {selectedFile && (
+            <div className="mb-3 rounded-lg bg-slate-950/50 px-3 py-2 text-sm text-slate-300">
+              {selectedFile.name}
+            </div>
+          )}
+
           <button
             onClick={onUpload}
-            disabled={uploadBusy}
-            className="w-full rounded-lg bg-indigo-500 px-4 py-3 font-semibold text-white hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-60"
+            disabled={
+              uploadBusy ||
+              !selectedFile ||
+              !instrument
+            }
+            className="w-full rounded-lg bg-indigo-500 px-4 py-3 font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            {uploadBusy ? 'Converting with Audiveris...' : 'Upload and Convert Sheet'}
+            {uploadBusy
+              ? 'Converting...'
+              : 'Upload & Convert'}
           </button>
-        </div>
-
-        <div className="mt-4 rounded-xl bg-slate-950/50 p-3 text-sm text-slate-400">
-          Recommended: beginner single-staff melody, no chords, no lyrics, no piano grand staff,
-          and not handwritten.
         </div>
       </section>
     );
   }
 
+  /*
+   * COUNT-IN
+   */
   if (countInBusy) {
     return (
       <section className="rounded-2xl bg-slate-900/80 p-5 shadow-lg">
         <div className="mb-4 flex flex-wrap gap-2">
-          <StepBadge number="1" label="Upload" done />
-          <StepBadge number="2" label="Tempo" done />
-          <StepBadge number="3" label="Practice" active />
+          <StepBadge
+            number="1"
+            label="Sheet"
+            done
+          />
+
+          <StepBadge
+            number="2"
+            label="Tempo"
+            done
+          />
+
+          <StepBadge
+            number="3"
+            label="Practice"
+            active
+          />
         </div>
 
-        <h2 className="mb-4 text-2xl font-semibold text-white">Count-In</h2>
+        <h2 className="mb-4 text-2xl font-semibold text-white">
+          Count-In
+        </h2>
 
         <div className="rounded-2xl bg-indigo-500/10 p-6 text-center">
           <p className="text-sm text-indigo-200">
-            {timeSignature.label} time at {tempo} BPM
+            {timeSignature.label}{' '}
+            · {tempo} BPM
           </p>
 
           <p className="my-4 text-7xl font-bold text-white">
@@ -612,42 +979,84 @@ export default function Controls() {
           </p>
 
           <p className="text-sm text-indigo-200">
-            Practice starts after {timeSignature.beats} clicks.
+            Practice starts after{' '}
+            {timeSignature.beats}{' '}
+            clicks.
           </p>
         </div>
       </section>
     );
   }
 
+  /*
+   * PRACTICE RUNNING
+   */
   if (practiceBusy) {
     return (
       <section className="rounded-2xl bg-slate-900/80 p-5 shadow-lg">
         <div className="mb-4 flex flex-wrap gap-2">
-          <StepBadge number="1" label="Upload" done />
-          <StepBadge number="2" label="Tempo" done />
-          <StepBadge number="3" label="Practice" active />
+          <StepBadge
+            number="1"
+            label="Sheet"
+            done
+          />
+
+          <StepBadge
+            number="2"
+            label="Tempo"
+            done
+          />
+
+          <StepBadge
+            number="3"
+            label="Practice"
+            active
+          />
         </div>
 
-        <h2 className="mb-2 text-2xl font-semibold text-white">Practice Running</h2>
+        <h2 className="mb-2 text-2xl font-semibold text-white">
+          Practice Running
+        </h2>
 
         <p className="mb-4 text-sm text-slate-300">
-          Follow the score cursor and play with the metronome.
+          {selectedInstrument?.label ||
+            'Instrument'}{' '}
+          · {tempo} BPM
         </p>
 
         <PracticeProgress />
 
         <div className="mb-4 rounded-xl border border-slate-700 p-4 text-sm text-slate-300">
           <p>
-            <span className="text-slate-500">Tempo:</span> {tempo} BPM
+            <span className="text-slate-500">
+              Tempo:
+            </span>{' '}
+            {tempo} BPM
           </p>
+
           <p>
-            <span className="text-slate-500">Time signature:</span> {timeSignature.label}
+            <span className="text-slate-500">
+              Time signature:
+            </span>{' '}
+            {timeSignature.label}
           </p>
+
           <p>
-            <span className="text-slate-500">Metronome:</span> {enableMetronome ? 'Enabled' : 'Disabled'}
+            <span className="text-slate-500">
+              Metronome:
+            </span>{' '}
+            {enableMetronome
+              ? 'Enabled'
+              : 'Disabled'}
           </p>
+
           <p>
-            <span className="text-slate-500">Feedback:</span> {enableFeedback ? 'Enabled' : 'Disabled'}
+            <span className="text-slate-500">
+              Feedback:
+            </span>{' '}
+            {enableFeedback
+              ? 'Enabled'
+              : 'Disabled'}
           </p>
         </div>
 
@@ -662,29 +1071,54 @@ export default function Controls() {
     );
   }
 
+  /*
+   * TEMPO
+   */
   if (!tempoConfirmed) {
     return (
       <section className="rounded-2xl bg-slate-900/80 p-5 shadow-lg">
         <div className="mb-4 flex flex-wrap gap-2">
-          <StepBadge number="1" label="Upload" done />
-          <StepBadge number="2" label="Tempo" active />
-          <StepBadge number="3" label="Practice" />
+          <StepBadge
+            number="1"
+            label="Sheet"
+            done
+          />
+
+          <StepBadge
+            number="2"
+            label="Tempo"
+            active
+          />
+
+          <StepBadge
+            number="3"
+            label="Practice"
+          />
         </div>
 
-        <h2 className="mb-2 text-2xl font-semibold text-white">Set Practice Tempo</h2>
+        <h2 className="mb-2 text-2xl font-semibold text-white">
+          Set Tempo
+        </h2>
 
-        <p className="mb-4 text-sm text-slate-300">
-          MAIstro detected the time signature as{' '}
-          <span className="font-semibold text-white">{timeSignature.label}</span>.
-          After confirming tempo, the system will count{' '}
-          <span className="font-semibold text-white">{timeSignature.beats}</span> beats before practice starts.
+        <p className="mb-4 text-sm text-slate-400">
+          {selectedInstrument?.label ||
+            'Instrument'}{' '}
+          · {timeSignature.label}
         </p>
 
         <div className="rounded-xl border border-slate-700 p-4">
           <div className="mb-4 rounded-xl bg-indigo-500/10 p-4 text-center">
-            <p className="text-sm text-indigo-200">Selected Tempo</p>
-            <p className="text-5xl font-bold text-white">{tempo}</p>
-            <p className="text-sm text-indigo-200">BPM</p>
+            <p className="text-sm text-indigo-200">
+              Tempo
+            </p>
+
+            <p className="text-5xl font-bold text-white">
+              {tempo}
+            </p>
+
+            <p className="text-sm text-indigo-200">
+              BPM
+            </p>
           </div>
 
           <input
@@ -692,17 +1126,27 @@ export default function Controls() {
             min="40"
             max="200"
             value={tempo}
-            onChange={(e) => setTempo(Number(e.target.value))}
+            onChange={(e) =>
+              setTempo(
+                Number(
+                  e.target.value,
+                ),
+              )
+            }
             className="w-full"
           />
 
           <div className="mt-2 flex justify-between text-xs text-slate-500">
-            <span>40 BPM</span>
-            <span>200 BPM</span>
+            <span>40</span>
+            <span>200</span>
           </div>
 
           <button
-            onClick={() => setTempoConfirmed(true)}
+            onClick={() =>
+              setTempoConfirmed(
+                true,
+              )
+            }
             className="mt-4 w-full rounded-lg bg-indigo-500 px-4 py-3 font-semibold text-white hover:bg-indigo-400"
           >
             Confirm Tempo
@@ -719,77 +1163,142 @@ export default function Controls() {
     );
   }
 
+  /*
+   * READY TO PRACTICE
+   */
   return (
     <section className="rounded-2xl bg-slate-900/80 p-5 shadow-lg">
       <div className="mb-4 flex flex-wrap gap-2">
-        <StepBadge number="1" label="Upload" done />
-        <StepBadge number="2" label="Tempo" done />
-        <StepBadge number="3" label="Practice" active />
+        <StepBadge
+          number="1"
+          label="Sheet"
+          done
+        />
+
+        <StepBadge
+          number="2"
+          label="Tempo"
+          done
+        />
+
+        <StepBadge
+          number="3"
+          label="Practice"
+          active
+        />
       </div>
 
-      <h2 className="mb-2 text-2xl font-semibold text-white">Ready to Practice</h2>
+      <h2 className="mb-2 text-2xl font-semibold text-white">
+        Ready to Practice
+      </h2>
 
-      <p className="mb-4 text-sm text-slate-300">
-        Press Start Practice. MAIstro will count {timeSignature.beats} beats in {timeSignature.label} time,
-        then practice will begin.
+      <p className="mb-4 text-sm text-slate-400">
+        {selectedInstrument?.label ||
+          'Instrument'}{' '}
+        · {tempo} BPM ·{' '}
+        {timeSignature.label}
       </p>
 
       {scoreTimeline.hasRecognizedRepeats && (
         <div className="mb-4 rounded-xl border border-sky-400/30 bg-sky-500/10 p-3 text-sm text-sky-200">
-          MAIstro found {scoreTimeline.totalRepeatCount}{' '}
+          MAIstro found{' '}
+          {scoreTimeline.totalRepeatCount}{' '}
           repeat section
-          {scoreTimeline.totalRepeatCount === 1 ? '' : 's'}.
-          The metronome, progress bar, and score cursor will follow
-          the repeated playback order.
-          {scoreTimeline.inferredRepeatCount > 0 && (
-            <>
-              {' '}
-              {scoreTimeline.inferredRepeatCount} closing repeat
-              {scoreTimeline.inferredRepeatCount === 1 ? ' was' : 's were'} inferred
-              from an unmatched forward repeat and a final heavy barline.
-            </>
-          )}
+          {scoreTimeline.totalRepeatCount ===
+            1
+            ? ''
+            : 's'}.
+
+          {scoreTimeline
+            .inferredRepeatCount >
+            0 && (
+              <>
+                {' '}
+                {
+                  scoreTimeline
+                    .inferredRepeatCount
+                } closing repeat
+                {scoreTimeline
+                  .inferredRepeatCount ===
+                  1
+                  ? ' was'
+                  : 's were'}{' '}
+                inferred.
+              </>
+            )}
         </div>
       )}
 
       {!scoreTimeline.hasRecognizedRepeats &&
-        scoreTimeline.doubleBarMeasures.length > 0 && (
+        scoreTimeline.doubleBarMeasures
+          .length > 0 && (
           <div className="mb-4 rounded-xl border border-amber-400/30 bg-amber-500/10 p-3 text-sm text-amber-200">
-            A plain double barline was detected at measure{' '}
-            {scoreTimeline.doubleBarMeasures.join(', ')}, but the
-            MusicXML contains no repeat instruction. A double
-            barline separates sections; it does not automatically
-            repeat them. If the source image has repeat dots,
-            Audiveris did not recognize them.
+            A plain double barline was
+            detected at measure{' '}
+            {scoreTimeline.doubleBarMeasures.join(
+              ', ',
+            )}
+            , but the MusicXML contains no
+            repeat instruction.
           </div>
         )}
 
       <div className="mb-4 rounded-xl border border-slate-700 p-4 text-sm text-slate-300">
         <p className="mb-2">
-          <span className="text-slate-500">Confirmed tempo:</span>{' '}
-          <span className="font-semibold text-white">{tempo} BPM</span>
+          <span className="text-slate-500">
+            Instrument:
+          </span>{' '}
+          <span className="font-semibold text-white">
+            {selectedInstrument?.label ||
+              '--'}
+          </span>
+        </p>
+
+        <p className="mb-2">
+          <span className="text-slate-500">
+            Tempo:
+          </span>{' '}
+          <span className="font-semibold text-white">
+            {tempo} BPM
+          </span>
         </p>
 
         <p className="mb-3">
-          <span className="text-slate-500">Detected time signature:</span>{' '}
-          <span className="font-semibold text-white">{timeSignature.label}</span>
+          <span className="text-slate-500">
+            Time signature:
+          </span>{' '}
+          <span className="font-semibold text-white">
+            {timeSignature.label}
+          </span>
         </p>
 
         <div className="flex flex-col gap-2">
           <label className="flex items-center gap-2">
             <input
               type="checkbox"
-              checked={enableMetronome}
-              onChange={(e) => setEnableMetronome(e.target.checked)}
+              checked={
+                enableMetronome
+              }
+              onChange={(e) =>
+                setEnableMetronome(
+                  e.target.checked,
+                )
+              }
             />
-            Enable metronome during practice
+            Enable metronome
           </label>
 
           <label className="flex items-center gap-2">
             <input
               type="checkbox"
-              checked={enableFeedback}
-              onChange={(e) => setEnableFeedback(e.target.checked)}
+              checked={
+                enableFeedback
+              }
+              onChange={(e) =>
+                setEnableFeedback(
+                  e.target.checked,
+                )
+              }
             />
             Enable feedback
           </label>
@@ -821,7 +1330,7 @@ export default function Controls() {
 
       {stats && (
         <div className="mt-4 rounded-xl bg-emerald-500/10 p-3 text-sm text-emerald-200">
-          Previous session saved. You may start another practice session using the same sheet.
+          Previous session saved.
         </div>
       )}
     </section>

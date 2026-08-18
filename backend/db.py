@@ -22,6 +22,10 @@ class Database:
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
+    # ============================================================
+    # DATABASE INITIALIZATION
+    # ============================================================
+
     def init(self) -> None:
         with self.connect() as conn:
             conn.executescript(
@@ -40,6 +44,8 @@ class Database:
                 CREATE TABLE IF NOT EXISTS sessions (
                     session_id TEXT PRIMARY KEY,
                     sheet_id TEXT NOT NULL,
+                    instrument TEXT NOT NULL DEFAULT 'flute',
+                    transposition_semitones INTEGER NOT NULL DEFAULT 0,
                     tempo INTEGER NOT NULL DEFAULT 120,
                     enable_metronome INTEGER NOT NULL DEFAULT 1,
                     enable_feedback INTEGER NOT NULL DEFAULT 1,
@@ -71,51 +77,233 @@ class Database:
                     expected_freq REAL NOT NULL,
                     actual_freq REAL NOT NULL,
                     cent_diff REAL,
-                    error_type TEXT NOT NULL CHECK(error_type IN ('pitch_error', 'timing_error')),
+                    error_type TEXT NOT NULL
+                        CHECK(error_type IN ('pitch_error', 'timing_error')),
                     timestamp REAL NOT NULL,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY(session_id) REFERENCES sessions(session_id)
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_pitch_session ON pitch_data(session_id);
-                CREATE INDEX IF NOT EXISTS idx_mistakes_session ON mistakes(session_id);
+                CREATE INDEX IF NOT EXISTS idx_pitch_session
+                ON pitch_data(session_id);
+
+                CREATE INDEX IF NOT EXISTS idx_mistakes_session
+                ON mistakes(session_id);
+
+                CREATE INDEX IF NOT EXISTS idx_sessions_started_at
+                ON sessions(started_at);
                 """
             )
+
+            # --------------------------------------------------------
+            # DATABASE MIGRATION
+            #
+            # Existing MAIstro databases already have sessions.
+            # SQLite CREATE TABLE IF NOT EXISTS will NOT add new
+            # columns to an existing table, so we explicitly check
+            # and add the instrument fields when necessary.
+            # --------------------------------------------------------
+
+            session_columns = {
+                row["name"]
+                for row in conn.execute(
+                    "PRAGMA table_info(sessions)"
+                ).fetchall()
+            }
+
+            if "instrument" not in session_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE sessions
+                    ADD COLUMN instrument TEXT NOT NULL DEFAULT 'flute'
+                    """
+                )
+
+            if "transposition_semitones" not in session_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE sessions
+                    ADD COLUMN transposition_semitones INTEGER NOT NULL DEFAULT 0
+                    """
+                )
+
+    # ============================================================
+    # SHEETS
+    # ============================================================
 
     def insert_sheet(self, sheet: dict[str, Any]) -> None:
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO sheets(sheet_id, filename, notes_count, duration_seconds, difficulty_score, musicxml_data, notes_json, uploaded_at)
-                VALUES(:sheet_id, :filename, :notes_count, :duration_seconds, :difficulty_score, :musicxml_data, :notes_json, :uploaded_at)
+                INSERT INTO sheets(
+                    sheet_id,
+                    filename,
+                    notes_count,
+                    duration_seconds,
+                    difficulty_score,
+                    musicxml_data,
+                    notes_json,
+                    uploaded_at
+                )
+                VALUES(
+                    :sheet_id,
+                    :filename,
+                    :notes_count,
+                    :duration_seconds,
+                    :difficulty_score,
+                    :musicxml_data,
+                    :notes_json,
+                    :uploaded_at
+                )
                 """,
                 sheet,
             )
 
-    def get_sheet(self, sheet_id: str) -> Optional[dict[str, Any]]:
+    def get_sheet(
+        self,
+        sheet_id: str,
+    ) -> Optional[dict[str, Any]]:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM sheets WHERE sheet_id=?", (sheet_id,)).fetchone()
+            row = conn.execute(
+                """
+                SELECT *
+                FROM sheets
+                WHERE sheet_id=?
+                """,
+                (sheet_id,),
+            ).fetchone()
+
             return dict(row) if row else None
 
     def get_latest_sheet(self) -> Optional[dict[str, Any]]:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM sheets ORDER BY uploaded_at DESC LIMIT 1").fetchone()
+            row = conn.execute(
+                """
+                SELECT *
+                FROM sheets
+                ORDER BY uploaded_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+
             return dict(row) if row else None
 
-    def create_session(self, session: dict[str, Any]) -> None:
+    # ============================================================
+    # PRACTICE SESSIONS
+    # ============================================================
+
+    def create_session(
+        self,
+        session: dict[str, Any],
+    ) -> None:
+        """
+        Create a practice session.
+
+        The session stores the instrument and its transposition
+        separately from the uploaded sheet.
+
+        Example:
+            instrument = "clarinet_bb"
+            transposition_semitones = -2
+        """
+
+        instrument = session.get("instrument") or "flute"
+        transposition_semitones = int(
+            session.get("transposition_semitones", 0)
+        )
+
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO sessions(session_id, sheet_id, tempo, enable_metronome, enable_feedback, started_at)
-                VALUES(:session_id, :sheet_id, :tempo, :enable_metronome, :enable_feedback, :started_at)
+                INSERT INTO sessions(
+                    session_id,
+                    sheet_id,
+                    instrument,
+                    transposition_semitones,
+                    tempo,
+                    enable_metronome,
+                    enable_feedback,
+                    started_at
+                )
+                VALUES(
+                    :session_id,
+                    :sheet_id,
+                    :instrument,
+                    :transposition_semitones,
+                    :tempo,
+                    :enable_metronome,
+                    :enable_feedback,
+                    :started_at
+                )
                 """,
-                session,
+                {
+                    **session,
+                    "instrument": instrument,
+                    "transposition_semitones": transposition_semitones,
+                },
             )
 
-    def get_session(self, session_id: str) -> Optional[dict[str, Any]]:
+    def get_session(
+        self,
+        session_id: str,
+    ) -> Optional[dict[str, Any]]:
         with self.connect() as conn:
-            row = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
+            row = conn.execute(
+                """
+                SELECT *
+                FROM sessions
+                WHERE session_id=?
+                """,
+                (session_id,),
+            ).fetchone()
+
             return dict(row) if row else None
+
+    # ============================================================
+    # PRACTICE HISTORY
+    # ============================================================
+
+    def get_practice_history(
+        self,
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    s.session_id,
+                    s.sheet_id,
+                    sh.filename,
+
+                    s.instrument,
+                    s.transposition_semitones,
+
+                    s.tempo,
+                    s.enable_metronome,
+                    s.enable_feedback,
+
+                    s.started_at,
+                    s.ended_at,
+
+                    s.pitch_accuracy,
+                    s.timing_drift_ms,
+                    s.mistakes_count
+
+                FROM sessions s
+
+                LEFT JOIN sheets sh
+                    ON s.sheet_id = sh.sheet_id
+
+                WHERE s.ended_at IS NOT NULL
+
+                ORDER BY s.started_at DESC
+                """
+            ).fetchall()
+
+        return [dict(row) for row in rows]
+
+    # ============================================================
+    # PITCH DATA
+    # ============================================================
 
     def insert_pitch_frame(
         self,
@@ -130,11 +318,35 @@ class Database:
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO pitch_data(session_id, timestamp, frequency, confidence, expected_freq, cent_diff, note_index, created_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO pitch_data(
+                    session_id,
+                    timestamp,
+                    frequency,
+                    confidence,
+                    expected_freq,
+                    cent_diff,
+                    note_index,
+                    created_at
+                )
+                VALUES(
+                    ?, ?, ?, ?, ?, ?, ?, ?
+                )
                 """,
-                (session_id, timestamp, frequency, confidence, expected_freq, cent_diff, note_index, utc_now_iso()),
+                (
+                    session_id,
+                    timestamp,
+                    frequency,
+                    confidence,
+                    expected_freq,
+                    cent_diff,
+                    note_index,
+                    utc_now_iso(),
+                ),
             )
+
+    # ============================================================
+    # MISTAKES
+    # ============================================================
 
     def insert_mistake(
         self,
@@ -149,90 +361,278 @@ class Database:
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO mistakes(session_id, note_index, expected_freq, actual_freq, cent_diff, error_type, timestamp, created_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO mistakes(
+                    session_id,
+                    note_index,
+                    expected_freq,
+                    actual_freq,
+                    cent_diff,
+                    error_type,
+                    timestamp,
+                    created_at
+                )
+                VALUES(
+                    ?, ?, ?, ?, ?, ?, ?, ?
+                )
                 """,
-                (session_id, note_index, expected_freq, actual_freq, cent_diff, error_type, timestamp, utc_now_iso()),
+                (
+                    session_id,
+                    note_index,
+                    expected_freq,
+                    actual_freq,
+                    cent_diff,
+                    error_type,
+                    timestamp,
+                    utc_now_iso(),
+                ),
             )
 
-    def finish_session(self, session_id: str) -> dict[str, Any]:
+    # ============================================================
+    # END SESSION
+    # ============================================================
+
+    def finish_session(
+        self,
+        session_id: str,
+    ) -> dict[str, Any]:
         stats = self.compute_session_stats(session_id)
+
         ended_at = utc_now_iso()
+
         with self.connect() as conn:
             conn.execute(
                 """
                 UPDATE sessions
-                SET ended_at=?, pitch_accuracy=?, timing_drift_ms=?, mistakes_count=?
+                SET
+                    ended_at=?,
+                    pitch_accuracy=?,
+                    timing_drift_ms=?,
+                    mistakes_count=?
                 WHERE session_id=?
                 """,
-                (ended_at, stats["pitch_accuracy"], stats["timing_drift_ms"], stats["mistakes_count"], session_id),
+                (
+                    ended_at,
+                    stats["pitch_accuracy"],
+                    stats["timing_drift_ms"],
+                    stats["mistakes_count"],
+                    session_id,
+                ),
             )
+
         stats["ended_at"] = ended_at
+
         return stats
 
-    def compute_session_stats(self, session_id: str) -> dict[str, Any]:
+    # ============================================================
+    # SESSION STATISTICS
+    # ============================================================
+
+    def compute_session_stats(
+        self,
+        session_id: str,
+    ) -> dict[str, Any]:
+
         with self.connect() as conn:
             frames = conn.execute(
-                "SELECT cent_diff, confidence FROM pitch_data WHERE session_id=? AND cent_diff IS NOT NULL",
+                """
+                SELECT
+                    cent_diff,
+                    confidence
+                FROM pitch_data
+                WHERE session_id=?
+                  AND cent_diff IS NOT NULL
+                """,
                 (session_id,),
             ).fetchall()
+
             mistakes_count = conn.execute(
-                "SELECT COUNT(*) AS c FROM mistakes WHERE session_id=?",
+                """
+                SELECT COUNT(*) AS c
+                FROM mistakes
+                WHERE session_id=?
+                """,
                 (session_id,),
             ).fetchone()["c"]
-            session = conn.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
-        valid = [abs(float(r["cent_diff"])) <= 50 for r in frames if r["cent_diff"] is not None]
-        pitch_accuracy = (sum(valid) / len(valid)) if valid else 0.0
-        # Timing drift is reserved for onset tracking. For now, compute frame-to-frame pitch deviation proxy in ms field as 0 until onset detector is enabled.
+
+            session = conn.execute(
+                """
+                SELECT *
+                FROM sessions
+                WHERE session_id=?
+                """,
+                (session_id,),
+            ).fetchone()
+
+        valid = [
+            abs(float(row["cent_diff"])) <= 50
+            for row in frames
+            if row["cent_diff"] is not None
+        ]
+
+        pitch_accuracy = (
+            sum(valid) / len(valid)
+            if valid
+            else 0.0
+        )
+
+        # Timing drift is currently reserved for
+        # onset/timing detection.
         timing_drift_ms = 0.0
+
         return {
             "session_id": session_id,
             "pitch_frames_count": len(frames),
             "pitch_accuracy": float(pitch_accuracy),
             "timing_drift_ms": float(timing_drift_ms),
             "mistakes_count": int(mistakes_count),
-            "started_at": session["started_at"] if session else "",
-            "ended_at": session["ended_at"] if session else None,
+            "started_at": (
+                session["started_at"]
+                if session
+                else ""
+            ),
+            "ended_at": (
+                session["ended_at"]
+                if session
+                else None
+            ),
         }
 
-    def get_recent_mistakes(self, session_id: str, limit: int = 25) -> list[dict[str, Any]]:
+    # ============================================================
+    # RECENT MISTAKES
+    # ============================================================
+
+    def get_recent_mistakes(
+        self,
+        session_id: str,
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT note_index, expected_freq, actual_freq, cent_diff, error_type, timestamp
-                FROM mistakes WHERE session_id=? ORDER BY id DESC LIMIT ?
+                SELECT
+                    note_index,
+                    expected_freq,
+                    actual_freq,
+                    cent_diff,
+                    error_type,
+                    timestamp
+                FROM mistakes
+                WHERE session_id=?
+                ORDER BY id DESC
+                LIMIT ?
                 """,
-                (session_id, limit),
+                (
+                    session_id,
+                    limit,
+                ),
             ).fetchall()
-        return [dict(r) for r in rows]
 
-    def difficult_measures(self, session_id: str) -> list[dict[str, Any]]:
+        return [dict(row) for row in rows]
+
+    # ============================================================
+    # DIFFICULT MEASURES
+    # ============================================================
+
+    def difficult_measures(
+        self,
+        session_id: str,
+    ) -> list[dict[str, Any]]:
+
         session = self.get_session(session_id)
+
         if not session:
             return []
-        sheet = self.get_sheet(session["sheet_id"])
-        notes = json.loads(sheet.get("notes_json", "[]")) if sheet else []
-        note_to_measure = {int(n["index"]): n.get("measure") for n in notes}
+
+        sheet = self.get_sheet(
+            session["sheet_id"]
+        )
+
+        notes = (
+            json.loads(
+                sheet.get("notes_json", "[]")
+            )
+            if sheet
+            else []
+        )
+
+        note_to_measure = {
+            int(note["index"]): note.get("measure")
+            for note in notes
+        }
+
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT note_index, COUNT(*) AS c, AVG(ABS(cent_diff)) AS avg_abs_cents FROM mistakes WHERE session_id=? GROUP BY note_index",
+                """
+                SELECT
+                    note_index,
+                    COUNT(*) AS c,
+                    AVG(ABS(cent_diff)) AS avg_abs_cents
+                FROM mistakes
+                WHERE session_id=?
+                GROUP BY note_index
+                """,
                 (session_id,),
             ).fetchall()
+
         measures: dict[Any, dict[str, Any]] = {}
-        for r in rows:
-            measure = note_to_measure.get(int(r["note_index"]), None)
-            key = measure if measure is not None else "unknown"
-            item = measures.setdefault(key, {"measure": key, "mistakes": 0, "avg_abs_cents": 0.0, "notes": []})
-            item["mistakes"] += int(r["c"])
-            item["notes"].append(int(r["note_index"]))
-            item["avg_abs_cents"] = max(float(item["avg_abs_cents"]), float(r["avg_abs_cents"] or 0))
-        return sorted(measures.values(), key=lambda x: x["mistakes"], reverse=True)
+
+        for row in rows:
+            measure = note_to_measure.get(
+                int(row["note_index"]),
+                None,
+            )
+
+            key = (
+                measure
+                if measure is not None
+                else "unknown"
+            )
+
+            item = measures.setdefault(
+                key,
+                {
+                    "measure": key,
+                    "mistakes": 0,
+                    "avg_abs_cents": 0.0,
+                    "notes": [],
+                },
+            )
+
+            item["mistakes"] += int(row["c"])
+
+            item["notes"].append(
+                int(row["note_index"])
+            )
+
+            item["avg_abs_cents"] = max(
+                float(item["avg_abs_cents"]),
+                float(
+                    row["avg_abs_cents"] or 0
+                ),
+            )
+
+        return sorted(
+            measures.values(),
+            key=lambda item: item["mistakes"],
+            reverse=True,
+        )
 
 
-def decode_notes_json(sheet: dict[str, Any] | None) -> list[dict[str, Any]]:
+# ================================================================
+# NOTES JSON HELPER
+# ================================================================
+
+def decode_notes_json(
+    sheet: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+
     if not sheet:
         return []
+
     try:
-        return json.loads(sheet.get("notes_json") or "[]")
+        return json.loads(
+            sheet.get("notes_json") or "[]"
+        )
     except json.JSONDecodeError:
         return []

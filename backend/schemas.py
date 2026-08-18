@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
+
 from pydantic import BaseModel, Field
 
 
@@ -44,7 +45,7 @@ class SheetMetadataResponse(BaseModel):
     duration_seconds: float
     difficulty_score: float
     uploaded_at: str
-    notes: list[NoteEvent] = []
+    notes: list[NoteEvent] = Field(default_factory=list)
     difficulty_label: str = "Beginner"
     estimated_grade: str = "Grade 1–2"
     omr_disclaimer_required: bool = False
@@ -54,9 +55,34 @@ class SheetMetadataResponse(BaseModel):
 
 class StartSessionRequest(BaseModel):
     sheet_id: Optional[str] = None
-    tempo: int = Field(default=120, ge=40, le=200)
+
+    tempo: int = Field(
+        default=120,
+        ge=40,
+        le=200,
+    )
+
     enable_metronome: bool = True
     enable_feedback: bool = True
+
+    # Instrument selected by the musician before uploading/practicing.
+    #
+    # flute:
+    #   non-transposing
+    #
+    # clarinet:
+    #   B♭ clarinet
+    #
+    # alto_saxophone:
+    #   E♭ alto saxophone
+    #
+    # The backend uses this value to convert the written
+    # MusicXML pitch into the concert-pitch target.
+    instrument: Literal[
+        "flute",
+        "clarinet_bb",
+        "alto_sax_eb",
+    ] = "flute"
 
 
 class SessionStartResponse(BaseModel):
@@ -82,7 +108,9 @@ class StatsResponse(BaseModel):
     mistakes_count: int
     started_at: str
     ended_at: Optional[str]
-    recent_mistakes: list[dict[str, Any]] = []
+    recent_mistakes: list[dict[str, Any]] = Field(
+        default_factory=list
+    )
 
 
 class PitchFrame(BaseModel):
@@ -92,7 +120,10 @@ class PitchFrame(BaseModel):
 
 
 class FeedbackMessage(BaseModel):
-    type: Literal["pitch_error", "timing_error"]
+    type: Literal[
+        "pitch_error",
+        "timing_error",
+    ]
     note_index: int
     frequency_expected: float
     frequency_actual: float
