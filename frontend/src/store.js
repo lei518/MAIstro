@@ -20,8 +20,18 @@ export const useMaistroStore = create((set, get) => ({
   currentNoteIndex: null,
   error: '',
 
+  // Reference playback (listen to the uploaded sheet). Independent
+  // of a practice session; see the playback module in Controls.jsx.
+  // isPaused is only meaningful while isPlaying is true.
+  isPlaying: false,
+  isPaused: false,
+
   uploadBusy: false,
   practiceBusy: false,
+
+  // True only while an active practice session (practiceBusy) is
+  // temporarily paused. Distinct from reference-playback's isPaused.
+  practicePaused: false,
 
   audioSource: import.meta.env.VITE_AUDIO_SOURCE || 'browser',
 
@@ -64,6 +74,13 @@ export const useMaistroStore = create((set, get) => ({
   setPracticeBusy: (practiceBusy) =>
     set({ practiceBusy }),
 
+  setPracticePaused: (practicePaused) =>
+    set({ practicePaused }),
+
+  setIsPlaying: (isPlaying) => set({ isPlaying }),
+
+  setIsPaused: (isPaused) => set({ isPaused }),
+
   setLatestPitch: (latestPitch) =>
     set({
       latestPitch,
@@ -84,5 +101,6 @@ export const useMaistroStore = create((set, get) => ({
       mistakes: [],
       currentNoteIndex: null,
       stats: null,
+      practicePaused: false,
     }),
 }));

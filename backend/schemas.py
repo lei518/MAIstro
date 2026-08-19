@@ -36,6 +36,25 @@ class SheetUploadResponse(BaseModel):
     musicxml: str
     notes: list[dict[str, Any]] = Field(default_factory=list)
     timestamp: str
+    # True when this upload matched an already-stored sheet by
+    # content hash — OMR was skipped and this is the existing sheet.
+    is_duplicate: bool = False
+    # The instrument selected at upload time — files the sheet into
+    # a folder (Flute / Clarinet / Alto Saxophone) in the library.
+    instrument: str = "flute"
+
+
+class SheetListItem(BaseModel):
+    """Lightweight entry for the sheet library list."""
+
+    sheet_id: str
+    filename: str
+    notes_count: int
+    duration_seconds: float
+    difficulty_score: float
+    difficulty_label: str = "Beginner"
+    instrument: str = "flute"
+    uploaded_at: str
 
 
 class SheetMetadataResponse(BaseModel):
@@ -51,6 +70,7 @@ class SheetMetadataResponse(BaseModel):
     omr_disclaimer_required: bool = False
     difficulty_reasons: list[str] = Field(default_factory=list)
     difficulty_features: dict[str, Any] = Field(default_factory=dict)
+    instrument: str = "flute"
 
 
 class StartSessionRequest(BaseModel):

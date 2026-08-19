@@ -1,50 +1,46 @@
 import { useMaistroStore } from '../store.js';
 
-export default function Header({ onOpenHistory }) {
+export default function Header() {
   const { session, wsStatus, health } = useMaistroStore();
 
   const connected = wsStatus === 'connected';
 
+  const pitchEngine = health?.audio_state?.pitch_engine;
+
+  const statusTitle = pitchEngine
+    ? `WebSocket: ${wsStatus} · Pitch engine: ${pitchEngine}`
+    : `WebSocket: ${wsStatus}`;
+
   return (
-    <header className="flex flex-col gap-3 rounded-2xl bg-slate-900/80 p-4 shadow-lg md:flex-row md:items-center md:justify-between">
-      <div>
-        <h1 className="text-3xl font-bold tracking-tight text-white">
+    <header className="flex shrink-0 items-baseline justify-between gap-4">
+      <div className="flex items-baseline gap-2">
+        <h1 className="text-base font-semibold tracking-tight text-white">
           MAIstro
         </h1>
 
-        <p className="text-sm text-slate-300">
-          AI-Powered Music Practice Assistant
-        </p>
+        <span className="hidden text-xs text-slate-600 sm:inline">
+          AI-powered practice assistant
+        </span>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 text-sm">
+      <div
+        className="flex items-center gap-2 text-xs text-slate-500"
+        title={statusTitle}
+      >
         <span
-          className={`rounded-full px-3 py-1 ${connected
-              ? 'bg-emerald-500/20 text-emerald-300'
-              : 'bg-slate-700 text-slate-300'
+          className={`h-1.5 w-1.5 rounded-full ${connected
+            ? 'bg-emerald-400'
+            : 'bg-slate-600'
             }`}
-        >
-          WebSocket: {wsStatus}
-        </span>
+        />
 
-        <span className="rounded-full bg-slate-800 px-3 py-1 text-slate-300">
-          Session:{' '}
-          {session?.session_id
-            ? session.session_id.slice(0, 8)
-            : 'none'}
-        </span>
+        {connected ? 'Connected' : 'Offline'}
 
-        <span className="rounded-full bg-indigo-500/20 px-3 py-1 text-indigo-200">
-          Pitch: {health?.audio_state?.pitch_engine || 'checking'}
-        </span>
-
-        <button
-          type="button"
-          onClick={onOpenHistory}
-          className="rounded-full bg-indigo-500 px-4 py-2 font-semibold text-white transition hover:bg-indigo-400"
-        >
-          Practice History
-        </button>
+        {session?.session_id && (
+          <span className="text-slate-700">
+            · {session.session_id.slice(0, 6)}
+          </span>
+        )}
       </div>
     </header>
   );

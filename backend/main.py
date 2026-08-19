@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -23,6 +24,7 @@ from .schemas import (
     EndSessionResponse,
     HealthResponse,
     SessionStartResponse,
+    SheetListItem,
     SheetMetadataResponse,
     SheetUploadResponse,
     StartSessionRequest,
@@ -208,7 +210,13 @@ def health() -> HealthResponse:
 )
 async def upload_sheet(
     file: UploadFile = File(...),
+    instrument: str = Form("flute"),
 ) -> SheetUploadResponse:
+
+    # Files the sheet into a library folder (Flute / Clarinet /
+    # Alto Saxophone). Reuses the same validation as /session/start
+    # so an unrecognized value fails the same way in both places.
+    normalized_instrument = normalize_instrument(instrument)
 
     filename = file.filename or "sheet.png"
     ext = Path(filename).suffix.lower()
@@ -231,6 +239,62 @@ async def upload_sheet(
         raise HTTPException(
             status_code=400,
             detail="Uploaded file is empty.",
+        )
+
+    # --------------------------------------------------------
+    # Duplicate detection
+    #
+    # Hash the raw file bytes and check whether this exact sheet
+    # has already been uploaded. If so, skip OMR (the slow step)
+    # entirely and hand back the existing sheet — no duplicate
+    # row, no reprocessing wait. Re-running analyzer.analyze() on
+    # the already-recognized MusicXML is cheap (pure parsing, not
+    # image recognition), so the response still carries the full
+    # difficulty detail rather than just cached summary fields.
+    # --------------------------------------------------------
+
+    content_hash = hashlib.sha256(data).hexdigest()
+
+    existing_sheet = db.get_sheet_by_hash(content_hash)
+
+    if existing_sheet:
+        existing_analysis = analyzer.analyze(
+            existing_sheet["musicxml_data"]
+        )
+
+        return SheetUploadResponse(
+            sheet_id=existing_sheet["sheet_id"],
+            filename=existing_sheet["filename"],
+            notes_count=existing_sheet["notes_count"],
+            duration_seconds=existing_sheet["duration_seconds"],
+            difficulty_score=existing_sheet["difficulty_score"],
+            difficulty_label=existing_analysis.get(
+                "difficulty_label",
+                existing_sheet.get("difficulty_label", "Beginner"),
+            ),
+            estimated_grade=existing_analysis.get(
+                "estimated_grade",
+                "Grade 1–2",
+            ),
+            omr_disclaimer_required=existing_analysis.get(
+                "omr_disclaimer_required",
+                False,
+            ),
+            difficulty_reasons=existing_analysis.get(
+                "difficulty_reasons",
+                [],
+            ),
+            difficulty_features=existing_analysis.get(
+                "difficulty_features",
+                {},
+            ),
+            musicxml=existing_sheet["musicxml_data"],
+            notes=existing_analysis["notes"],
+            timestamp=existing_sheet["uploaded_at"],
+            is_duplicate=True,
+            instrument=existing_sheet.get(
+                "instrument", "flute"
+            ),
         )
 
     sheet_id = str(uuid4())
@@ -261,6 +325,11 @@ async def upload_sheet(
             "notes_count": analysis["notes_count"],
             "duration_seconds": analysis["duration_seconds"],
             "difficulty_score": analysis["difficulty_score"],
+            "difficulty_label": analysis.get(
+                "difficulty_label", "Beginner"
+            ),
+            "instrument": normalized_instrument,
+            "content_hash": content_hash,
             "musicxml_data": musicxml,
             "notes_json": analysis["notes_json"],
             "uploaded_at": uploaded_at,
@@ -303,6 +372,8 @@ async def upload_sheet(
         musicxml=musicxml,
         notes=analysis["notes"],
         timestamp=uploaded_at,
+        is_duplicate=False,
+        instrument=normalized_instrument,
     )
 
 
@@ -326,6 +397,8 @@ def get_sheet(
             detail="Sheet not found",
         )
 
+    analysis = analyzer.analyze(sheet["musicxml_data"])
+
     return SheetMetadataResponse(
         sheet_id=sheet["sheet_id"],
         filename=sheet["filename"],
@@ -334,6 +407,27 @@ def get_sheet(
         difficulty_score=sheet["difficulty_score"],
         uploaded_at=sheet["uploaded_at"],
         notes=decode_notes_json(sheet),
+        difficulty_label=analysis.get(
+            "difficulty_label",
+            sheet.get("difficulty_label", "Beginner"),
+        ),
+        estimated_grade=analysis.get(
+            "estimated_grade",
+            "Grade 1–2",
+        ),
+        omr_disclaimer_required=analysis.get(
+            "omr_disclaimer_required",
+            False,
+        ),
+        difficulty_reasons=analysis.get(
+            "difficulty_reasons",
+            [],
+        ),
+        difficulty_features=analysis.get(
+            "difficulty_features",
+            {},
+        ),
+        instrument=sheet.get("instrument", "flute"),
     )
 
 
@@ -354,6 +448,26 @@ def get_sheet_musicxml(
         "sheet_id": sheet_id,
         "musicxml": sheet["musicxml_data"],
     }
+
+
+# ============================================================
+# SHEET LIBRARY
+# ============================================================
+
+@app.get(
+    "/sheets",
+    response_model=list[SheetListItem],
+)
+def list_sheets() -> list[SheetListItem]:
+    """
+    Lightweight list of previously uploaded sheets, so the
+    musician can reuse a file instead of uploading it again.
+    """
+
+    return [
+        SheetListItem(**row)
+        for row in db.list_sheets()
+    ]
 
 
 # ============================================================

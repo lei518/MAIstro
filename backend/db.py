@@ -127,6 +127,60 @@ class Database:
                     """
                 )
 
+            # --------------------------------------------------------
+            # SHEETS MIGRATION
+            #
+            # content_hash: SHA-256 of the uploaded file's bytes, used
+            # to detect re-uploads of a sheet that's already on file
+            # so we can skip re-running OMR and avoid duplicate rows.
+            #
+            # difficulty_label: persisted at upload time so the sheet
+            # library (and any endpoint listing sheets) can show an
+            # accurate Beginner/Intermediate/Advanced badge without
+            # having to re-parse and re-analyze the MusicXML.
+            # --------------------------------------------------------
+
+            sheet_columns = {
+                row["name"]
+                for row in conn.execute(
+                    "PRAGMA table_info(sheets)"
+                ).fetchall()
+            }
+
+            if "content_hash" not in sheet_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE sheets
+                    ADD COLUMN content_hash TEXT
+                    """
+                )
+
+            if "difficulty_label" not in sheet_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE sheets
+                    ADD COLUMN difficulty_label TEXT NOT NULL DEFAULT 'Beginner'
+                    """
+                )
+
+            # instrument: which instrument was selected when this
+            # sheet was uploaded — used to file it into a folder in
+            # the sheet library (Flute / Clarinet / Alto Saxophone).
+            if "instrument" not in sheet_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE sheets
+                    ADD COLUMN instrument TEXT NOT NULL DEFAULT 'flute'
+                    """
+                )
+
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sheets_content_hash
+                ON sheets(content_hash)
+                """
+            )
+
     # ============================================================
     # SHEETS
     # ============================================================
@@ -141,6 +195,9 @@ class Database:
                     notes_count,
                     duration_seconds,
                     difficulty_score,
+                    difficulty_label,
+                    instrument,
+                    content_hash,
                     musicxml_data,
                     notes_json,
                     uploaded_at
@@ -151,12 +208,22 @@ class Database:
                     :notes_count,
                     :duration_seconds,
                     :difficulty_score,
+                    :difficulty_label,
+                    :instrument,
+                    :content_hash,
                     :musicxml_data,
                     :notes_json,
                     :uploaded_at
                 )
                 """,
-                sheet,
+                {
+                    **sheet,
+                    "difficulty_label": sheet.get("difficulty_label")
+                    or "Beginner",
+                    "instrument": sheet.get("instrument")
+                    or "flute",
+                    "content_hash": sheet.get("content_hash"),
+                },
             )
 
     def get_sheet(
@@ -187,6 +254,62 @@ class Database:
             ).fetchone()
 
             return dict(row) if row else None
+
+    def get_sheet_by_hash(
+        self,
+        content_hash: Optional[str],
+    ) -> Optional[dict[str, Any]]:
+        """
+        Look up a previously uploaded sheet by the SHA-256 hash of
+        its source file bytes. Used to detect re-uploads of a sheet
+        that's already on file, so OMR doesn't have to run again.
+        """
+
+        if not content_hash:
+            return None
+
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT *
+                FROM sheets
+                WHERE content_hash=?
+                """,
+                (content_hash,),
+            ).fetchone()
+
+            return dict(row) if row else None
+
+    def list_sheets(
+        self,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """
+        Lightweight listing for the sheet library — deliberately
+        excludes musicxml_data and notes_json (large blobs not
+        needed until a specific sheet is actually selected).
+        """
+
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    sheet_id,
+                    filename,
+                    notes_count,
+                    duration_seconds,
+                    difficulty_score,
+                    difficulty_label,
+                    instrument,
+                    uploaded_at
+                FROM sheets
+                ORDER BY uploaded_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+            return [dict(row) for row in rows]
 
     # ============================================================
     # PRACTICE SESSIONS

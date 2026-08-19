@@ -41,6 +41,47 @@ export async function uploadSheet(file, instrument = 'flute') {
 }
 
 /**
+ * List previously uploaded sheets (lightweight — no MusicXML
+ * payload), for the "choose an existing file" library.
+ */
+export async function listSheets() {
+  const { data } = await api.get('/sheets');
+  return data;
+}
+
+/**
+ * Load a previously uploaded sheet for practice.
+ *
+ * The backend splits sheet data across two endpoints (metadata,
+ * and the MusicXML payload itself) — this merges both into a
+ * single object shaped exactly like uploadSheet()'s response, so
+ * the caller can pass it straight to the store either way.
+ */
+export async function loadSheet(sheetId) {
+  const [{ data: metadata }, { data: xmlPayload }] =
+    await Promise.all([
+      api.get(`/sheet/${sheetId}`),
+      api.get(`/sheet/${sheetId}/musicxml`),
+    ]);
+
+  return {
+    sheet_id: metadata.sheet_id,
+    filename: metadata.filename,
+    notes_count: metadata.notes_count,
+    duration_seconds: metadata.duration_seconds,
+    difficulty_score: metadata.difficulty_score,
+    difficulty_label: metadata.difficulty_label,
+    estimated_grade: metadata.estimated_grade,
+    omr_disclaimer_required: metadata.omr_disclaimer_required,
+    difficulty_reasons: metadata.difficulty_reasons,
+    difficulty_features: metadata.difficulty_features,
+    musicxml: xmlPayload.musicxml,
+    notes: metadata.notes,
+    timestamp: metadata.uploaded_at,
+  };
+}
+
+/**
  * Start a practice session.
  */
 export async function startSession(payload) {

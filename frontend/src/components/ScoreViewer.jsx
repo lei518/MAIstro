@@ -251,9 +251,9 @@ function buildPlaybackCursorTimeline(
         (sourceBeat, sourceCursorIndex) => {
           const belongsToMeasure =
             sourceBeat >=
-              sourceStart - 0.000001 &&
+            sourceStart - 0.000001 &&
             sourceBeat <
-              sourceEnd - 0.000001;
+            sourceEnd - 0.000001;
 
           if (!belongsToMeasure) {
             return;
@@ -283,14 +283,14 @@ function buildPlaybackCursorTimeline(
   return playbackSteps.length > 0
     ? playbackSteps
     : [
-        {
-          playbackBeat: 0,
-          sourceBeat: 0,
-          sourceCursorIndex: 0,
-          sourceMeasureIndex: 0,
-          repeatPass: 1,
-        },
-      ];
+      {
+        playbackBeat: 0,
+        sourceBeat: 0,
+        sourceCursorIndex: 0,
+        sourceMeasureIndex: 0,
+        repeatPass: 1,
+      },
+    ];
 }
 
 function findCursorIndexAtBeat(
@@ -306,10 +306,10 @@ function findCursorIndexAtBeat(
 
     const middleValue =
       typeof cursorBeatTimeline[middle] ===
-      'number'
+        'number'
         ? cursorBeatTimeline[middle]
         : cursorBeatTimeline[middle]
-            ?.playbackBeat ?? 0;
+          ?.playbackBeat ?? 0;
 
     if (
       middleValue <=
@@ -508,7 +508,7 @@ export default function ScoreViewer() {
       top: Math.max(
         0,
         indicatorTopInsideBox -
-          scrollBox.clientHeight / 2,
+        scrollBox.clientHeight / 2,
       ),
       behavior: 'smooth',
     });
@@ -619,7 +619,7 @@ export default function ScoreViewer() {
         0,
         (performance.now() -
           clock.startPerformanceMs) /
-          millisecondsPerBeat,
+        millisecondsPerBeat,
       ),
     );
 
@@ -683,6 +683,45 @@ export default function ScoreViewer() {
     if (hideIndicator && indicatorRef.current) {
       indicatorRef.current.style.display = 'none';
     }
+  }
+
+  function pauseCursorClock() {
+    cancelCursorAnimation();
+
+    const clock = practiceClockRef.current;
+
+    if (!clock) return;
+
+    clock.running = false;
+    clock.pausedAtPerformanceMs = performance.now();
+
+    // Deliberately do not hide the indicator here — a paused cursor
+    // should stay visible exactly where it stopped, unlike a full
+    // stop which clears it.
+  }
+
+  function resumeCursorClock() {
+    const clock = practiceClockRef.current;
+
+    if (!clock) return;
+
+    const pausedAt =
+      clock.pausedAtPerformanceMs ?? performance.now();
+
+    const pausedDurationMs = performance.now() - pausedAt;
+
+    // Shift the clock's reference start time forward by however
+    // long we were paused, so runCursorClock's elapsed-beats math
+    // continues from the same position rather than jumping ahead.
+    clock.startPerformanceMs += pausedDurationMs;
+    delete clock.pausedAtPerformanceMs;
+
+    clock.running = true;
+
+    cancelCursorAnimation();
+
+    cursorAnimationFrameRef.current =
+      requestAnimationFrame(runCursorClock);
   }
 
   useEffect(() => {
@@ -898,8 +937,8 @@ export default function ScoreViewer() {
 
       const finalPlaybackStep =
         playbackCursorTimelineRef.current[
-          playbackCursorTimelineRef.current
-            .length - 1
+        playbackCursorTimelineRef.current
+          .length - 1
         ];
 
       moveCursorToIndex(
@@ -927,6 +966,16 @@ export default function ScoreViewer() {
     );
 
     window.addEventListener(
+      'maistro:practice-pause',
+      pauseCursorClock,
+    );
+
+    window.addEventListener(
+      'maistro:practice-resume',
+      resumeCursorClock,
+    );
+
+    window.addEventListener(
       'maistro:score-complete',
       handleComplete,
     );
@@ -950,6 +999,16 @@ export default function ScoreViewer() {
       );
 
       window.removeEventListener(
+        'maistro:practice-pause',
+        pauseCursorClock,
+      );
+
+      window.removeEventListener(
+        'maistro:practice-resume',
+        resumeCursorClock,
+      );
+
+      window.removeEventListener(
         'maistro:score-complete',
         handleComplete,
       );
@@ -963,12 +1022,12 @@ export default function ScoreViewer() {
 
   if (!sheet) {
     return (
-      <section className="rounded-2xl bg-white p-6 shadow-lg">
-        <h2 className="text-xl font-semibold text-slate-900">
+      <section className="rounded-2xl border border-slate-800/70 bg-slate-900/40 p-6">
+        <h2 className="text-lg font-semibold text-white">
           Score Viewer
         </h2>
 
-        <p className="mt-2 text-sm text-slate-600">
+        <p className="mt-2 text-sm text-slate-500">
           Upload a beginner sheet image to render the score here.
         </p>
       </section>
@@ -980,18 +1039,18 @@ export default function ScoreViewer() {
     !disclaimerAccepted
   ) {
     return (
-      <section className="rounded-2xl bg-white p-6 shadow-lg">
-        <div className="rounded-2xl border border-amber-300 bg-amber-50 p-6">
-          <p className="mb-2 text-sm font-semibold uppercase tracking-[0.2em] text-amber-700">
+      <section className="rounded-2xl border border-slate-800/70 bg-slate-900/40 p-4">
+        <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 p-6">
+          <p className="mb-2 text-xs font-semibold uppercase tracking-[0.2em] text-amber-300">
             OMR Accuracy Disclaimer
           </p>
 
-          <h2 className="mb-3 text-2xl font-bold text-amber-950">
+          <h2 className="mb-3 text-xl font-bold text-white">
             This sheet was classified as{' '}
             {sheet.difficulty_label}.
           </h2>
 
-          <p className="mb-4 text-sm leading-6 text-amber-900">
+          <p className="mb-4 text-sm leading-6 text-amber-100/80">
             MAIstro is optimized for beginner, single-staff music
             sheets. Since this uploaded sheet was classified as{' '}
             {sheet.difficulty_label}, Audiveris may render some
@@ -1001,13 +1060,13 @@ export default function ScoreViewer() {
           </p>
 
           {sheet.difficulty_reasons?.length > 0 && (
-            <div className="mb-4 rounded-xl bg-white/70 p-4">
-              <p className="mb-2 font-semibold text-amber-950">
+            <div className="mb-4 rounded-xl bg-slate-950/40 p-4">
+              <p className="mb-2 text-sm font-semibold text-amber-200">
                 Why this was classified as{' '}
                 {sheet.difficulty_label}:
               </p>
 
-              <ul className="list-disc space-y-1 pl-5 text-sm text-amber-900">
+              <ul className="list-disc space-y-1 pl-5 text-sm text-amber-100/70">
                 {sheet.difficulty_reasons.map(
                   (reason, index) => (
                     <li key={`${reason}-${index}`}>
@@ -1034,34 +1093,28 @@ export default function ScoreViewer() {
   }
 
   return (
-    <section className="rounded-2xl bg-white p-4 shadow-lg">
-      <div className="mb-4 border-b border-slate-200 pb-3">
-        <h2 className="text-2xl font-bold text-slate-900">
-          Rendered Music Sheet
+    <section className="flex h-full min-h-0 flex-col rounded-2xl border border-slate-800/70 bg-slate-900/40 p-3">
+      <div className="mb-1.5 flex shrink-0 items-center justify-between">
+        <h2 className="text-sm font-semibold text-slate-400">
+          Score
         </h2>
-
-        <p className="text-sm text-slate-600">
-          The neon-blue dash uses the score's real note timings
-          and follows MusicXML repeat instructions when they are
-          present.
-        </p>
       </div>
 
       {renderState === 'loading' && (
-        <div className="mb-3 rounded-xl bg-slate-100 p-4 text-sm text-slate-700">
-          Rendering MusicXML score...
+        <div className="mb-3 shrink-0 rounded-xl border border-slate-800/70 bg-slate-950/40 p-4 text-sm text-slate-400">
+          Rendering score…
         </div>
       )}
 
       {renderState === 'error' && (
-        <div className="mb-3 rounded-xl bg-rose-100 p-4 text-sm text-rose-700">
+        <div className="mb-3 shrink-0 rounded-xl border border-rose-400/20 bg-rose-500/10 p-4 text-sm text-rose-200">
           Score rendering failed: {renderError}
         </div>
       )}
 
       <div
         ref={scrollRef}
-        className="relative h-[72vh] w-full overflow-y-auto overflow-x-hidden rounded-xl border border-slate-200 bg-white"
+        className="relative w-full min-h-[280px] flex-1 overflow-y-auto overflow-x-hidden rounded-xl border border-slate-800/50 bg-white"
       >
         <div
           ref={containerRef}
@@ -1074,11 +1127,6 @@ export default function ScoreViewer() {
           aria-hidden="true"
         />
       </div>
-
-      <p className="mt-3 text-sm text-slate-500">
-        The dash is positioned from the active note's SVG
-        bounding box, so it stays below the complete note shape.
-      </p>
     </section>
   );
 }

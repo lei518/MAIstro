@@ -72,7 +72,7 @@ export default function PracticeProgress() {
         Math.max(
           0,
           (performance.now() - clock.startPerformanceMs) /
-            millisecondsPerBeat,
+          millisecondsPerBeat,
         ),
       );
 
@@ -129,6 +129,41 @@ export default function PracticeProgress() {
       setBeatInMeasure(nextBeatInMeasure);
     }
 
+    function handlePause() {
+      cancelAnimation();
+
+      const clock = clockRef.current;
+
+      if (!clock) return;
+
+      clock.running = false;
+      clock.pausedAtPerformanceMs = performance.now();
+    }
+
+    function handleResume() {
+      const clock = clockRef.current;
+
+      if (!clock) return;
+
+      const pausedAt =
+        clock.pausedAtPerformanceMs ?? performance.now();
+
+      const pausedDurationMs =
+        performance.now() - pausedAt;
+
+      // Shift the clock forward by however long we were paused so
+      // the elapsed-beats math continues from the same position
+      // instead of jumping ahead.
+      clock.startPerformanceMs += pausedDurationMs;
+      delete clock.pausedAtPerformanceMs;
+      clock.running = true;
+
+      cancelAnimation();
+
+      animationFrameRef.current =
+        requestAnimationFrame(animateProgress);
+    }
+
     function handleComplete(event) {
       cancelAnimation();
 
@@ -168,6 +203,16 @@ export default function PracticeProgress() {
     );
 
     window.addEventListener(
+      'maistro:practice-pause',
+      handlePause,
+    );
+
+    window.addEventListener(
+      'maistro:practice-resume',
+      handleResume,
+    );
+
+    window.addEventListener(
       'maistro:score-complete',
       handleComplete,
     );
@@ -196,6 +241,16 @@ export default function PracticeProgress() {
       );
 
       window.removeEventListener(
+        'maistro:practice-pause',
+        handlePause,
+      );
+
+      window.removeEventListener(
+        'maistro:practice-resume',
+        handleResume,
+      );
+
+      window.removeEventListener(
         'maistro:score-complete',
         handleComplete,
       );
@@ -217,9 +272,9 @@ export default function PracticeProgress() {
   const progress =
     totalBeats > 0
       ? Math.min(
-          100,
-          (clampedElapsedBeats / totalBeats) * 100,
-        )
+        100,
+        (clampedElapsedBeats / totalBeats) * 100,
+      )
       : 0;
 
   const scoreState = getScoreStateAtBeat(
@@ -239,129 +294,76 @@ export default function PracticeProgress() {
   const displayedBeatInMeasure =
     beatInMeasure || scoreState.beatInMeasure;
 
+  if (totalBeats === 0) {
+    return (
+      <p className="text-xs text-amber-300/80">
+        Could not calculate the score duration from this MusicXML.
+      </p>
+    );
+  }
+
   return (
-    <section
-      className="mb-4 rounded-2xl border border-indigo-400/30 bg-slate-950/50 p-4"
+    <div
+      className="flex min-w-[220px] flex-1 items-center gap-3"
       aria-label="Practice progress"
     >
-      <div className="mb-3 flex items-start justify-between gap-3">
-        <div>
-          <h3 className="text-lg font-semibold text-white">
-            Practice Progress
-          </h3>
+      <div className="hidden items-center gap-1 sm:flex">
+        {Array.from(
+          { length: scoreState.beatsPerMeasure },
+          (_, index) => index + 1,
+        ).map((beat) => {
+          const active =
+            practiceBusy &&
+            !scoreComplete &&
+            beat === displayedBeatInMeasure;
 
-          <p
-            className="text-sm text-slate-400"
-            aria-live="polite"
-          >
-            {scoreComplete
-              ? 'You reached the end of the score.'
-              : practiceBusy
-                ? `Measure ${scoreState.measureNumber} of ${timeline.totalMeasures}`
-                : 'Practice has not started.'}
-          </p>
-        </div>
-
-        <div className="text-right">
-          <p className="text-2xl font-bold text-white">
-            {Math.round(progress)}%
-          </p>
-
-          <p className="text-xs text-slate-400">
-            {formatTime(elapsedSeconds)}
-            {' / '}
-            {formatTime(totalSeconds)}
-          </p>
-        </div>
+          return (
+            <span
+              key={beat}
+              className={[
+                'flex h-6 w-6 items-center justify-center rounded-full border text-xs font-bold transition-transform duration-100',
+                active
+                  ? 'scale-110 border-indigo-300 bg-indigo-500 text-white'
+                  : 'border-slate-700 bg-slate-800/70 text-slate-500',
+              ].join(' ')}
+            >
+              {beat}
+            </span>
+          );
+        })}
       </div>
 
-      <div
-        className="relative my-2"
-        role="progressbar"
-        aria-label="Score progress"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(progress)}
-      >
-        <div className="h-4 overflow-hidden rounded-full bg-slate-800">
+      <div className="min-w-0 flex-1">
+        <div className="mb-1 flex items-center justify-between text-xs text-slate-500">
+          <span>
+            {scoreComplete
+              ? 'Complete'
+              : `Measure ${scoreState.measureNumber}/${timeline.totalMeasures}`}
+          </span>
+
+          <span>
+            {formatTime(elapsedSeconds)} / {formatTime(totalSeconds)}
+          </span>
+        </div>
+
+        <div
+          className="h-1.5 overflow-hidden rounded-full bg-slate-800"
+          role="progressbar"
+          aria-label="Score progress"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(progress)}
+        >
           <div
             className="h-full rounded-full bg-indigo-500 transition-[width] duration-75 ease-linear"
             style={{ width: `${progress}%` }}
           />
         </div>
-
-        <div
-          className="pointer-events-none absolute top-1/2 h-7 w-7 -translate-x-1/2 -translate-y-1/2 rounded-full border-4 border-white bg-indigo-500 shadow-lg transition-[left] duration-75 ease-linear"
-          style={{
-            left: `${Math.min(
-              99,
-              Math.max(1, progress),
-            )}%`,
-          }}
-          aria-hidden="true"
-        />
       </div>
 
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex gap-2">
-          {Array.from(
-            { length: scoreState.beatsPerMeasure },
-            (_, index) => index + 1,
-          ).map((beat) => {
-            const active =
-              practiceBusy &&
-              !scoreComplete &&
-              beat === displayedBeatInMeasure;
-
-            return (
-              <span
-                key={beat}
-                className={[
-                  'flex h-9 w-9 items-center justify-center rounded-full border',
-                  'text-sm font-bold transition-transform duration-100',
-                  active
-                    ? 'scale-110 border-indigo-300 bg-indigo-500 text-white'
-                    : 'border-slate-600 bg-slate-800 text-slate-400',
-                ].join(' ')}
-              >
-                {beat}
-              </span>
-            );
-          })}
-        </div>
-
-        <div className="text-right text-sm text-slate-400">
-          <p>
-            Beat{' '}
-            <span className="font-semibold text-white">
-              {displayedBeatInMeasure || '—'}
-            </span>
-            {' / '}
-            {scoreState.beatsPerMeasure}
-          </p>
-
-          <p>
-            {timeline.timeSignature}
-            {' • '}
-            <span className="font-semibold text-white">
-              {tempo} BPM
-            </span>
-          </p>
-
-          <p className="text-xs text-slate-500">
-            Score beat {clampedElapsedBeats.toFixed(1)}
-            {' / '}
-            {totalBeats.toFixed(1)}
-          </p>
-        </div>
-      </div>
-
-      {totalBeats === 0 && (
-        <p className="mt-3 rounded-lg bg-amber-500/10 p-3 text-sm text-amber-200">
-          MAIstro could not calculate the score duration from this
-          MusicXML file.
-        </p>
-      )}
-    </section>
+      <p className="w-10 shrink-0 text-right text-sm font-bold text-white">
+        {Math.round(progress)}%
+      </p>
+    </div>
   );
 }
