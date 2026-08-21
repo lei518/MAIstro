@@ -3,13 +3,23 @@ import { create } from 'zustand';
 export const useMaistroStore = create((set, get) => ({
   health: null,
   sheet: null,
+  // Informational notice shown briefly after loading a sheet —
+  // e.g. "already in your library" on a duplicate upload, or "now
+  // also available under Clarinet" after selecting an existing
+  // sheet with a different instrument active. Settable from
+  // wherever a sheet gets loaded (Sidebar library, the Upload
+  // screen's Your Files tab, or a fresh upload).
+  sheetNotice: null,
   session: null,
   stats: null,
   wsStatus: 'disconnected',
 
   // Selected instrument — canonical id string ('flute',
-  // 'clarinet_bb', 'alto_sax_eb'). See src/constants/instruments.js.
-  instrument: 'flute',
+  // 'clarinet_bb', 'alto_sax_eb'), or null if nothing's been
+  // chosen yet. Picking a sheet from a library folder sets this to
+  // match that folder; uploading a new sheet asks explicitly.
+  // See src/constants/instruments.js.
+  instrument: null,
 
   tempo: 120,
   enableMetronome: true,
@@ -38,6 +48,8 @@ export const useMaistroStore = create((set, get) => ({
   setHealth: (health) => set({ health }),
 
   setInstrument: (instrument) => set({ instrument }),
+
+  setSheetNotice: (sheetNotice) => set({ sheetNotice }),
 
   setSheet: (sheet) =>
     set({

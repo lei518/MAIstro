@@ -7,16 +7,14 @@ import {
 import {
   endSession,
   getStats,
-  loadSheet,
   openPracticeSocket,
   startSession,
   uploadSheet,
 } from '../api/client.js';
 import { useMaistroStore } from '../store.js';
 import { getInstrument } from '../constants/instruments.js';
-import { useSheetLibrary, groupSheetsByInstrument } from '../hooks/useSheetLibrary.js';
-import SheetFolder from './SheetFolder.jsx';
 import Popover from './Popover.jsx';
+import InstrumentPicker from './InstrumentPicker.jsx';
 import {
   statusFromPitch,
   getWrittenNote,
@@ -437,19 +435,6 @@ export default function Controls() {
   const [selectedFile, setSelectedFile] =
     useState(null);
 
-  // Upload screen: choose between a previously uploaded file or a
-  // fresh one from the device. Defaults to 'device' to preserve the
-  // existing single-file-input behavior for first-time uploads.
-  const [uploadMode, setUploadMode] = useState('device');
-  const [loadingLibrarySheetId, setLoadingLibrarySheetId] =
-    useState(null);
-
-  const {
-    sheets: librarySheets,
-    loading: libraryLoading,
-    error: libraryError,
-  } = useSheetLibrary(uploadMode === 'library');
-
   const inputRef = useRef(null);
 
   // Mirror of isPlaying for cleanup closures that capture an old render.
@@ -466,6 +451,7 @@ export default function Controls() {
 
   const {
     sheet,
+    sheetNotice,
     session,
     tempo,
     enableMetronome,
@@ -485,6 +471,8 @@ export default function Controls() {
     setEnableMetronome,
     setEnableFeedback,
     setSheet,
+    setInstrument,
+    setSheetNotice,
     setSession,
     setStats,
     setWsStatus,
@@ -561,7 +549,7 @@ export default function Controls() {
 
     if (!instrument) {
       setError(
-        'No instrument selected. Please return to instrument setup.',
+        'Choose an instrument above before uploading.',
       );
       return;
     }
@@ -616,6 +604,12 @@ export default function Controls() {
           instrument,
         );
 
+      setSheetNotice(
+        uploaded.is_duplicate
+          ? 'This file was already in your library — loaded the existing version instead of converting it again.'
+          : null,
+      );
+
       setSheet(uploaded);
       setTempoConfirmed(false);
     } catch (err) {
@@ -626,28 +620,6 @@ export default function Controls() {
       );
     } finally {
       setUploadBusy(false);
-    }
-  }
-
-  async function onSelectLibrarySheet(sheetId) {
-    if (sheet?.sheet_id === sheetId) return;
-
-    setLoadingLibrarySheetId(sheetId);
-    setError('');
-
-    try {
-      const loaded = await loadSheet(sheetId);
-
-      setSheet(loaded);
-      setTempoConfirmed(false);
-    } catch (err) {
-      setError(
-        err.response?.data?.detail?.message ||
-        err.response?.data?.detail ||
-        err.message,
-      );
-    } finally {
-      setLoadingLibrarySheetId(null);
     }
   }
 
@@ -1209,7 +1181,7 @@ export default function Controls() {
 
     if (!instrument) {
       setError(
-        'No instrument selected. Please return to instrument setup.',
+        'No instrument is set for this sheet — try selecting it again.',
       );
       return;
     }
@@ -1436,6 +1408,7 @@ export default function Controls() {
     setSession(null);
     setStats(null);
     setSelectedFile(null);
+    setSheetNotice(null);
 
     if (inputRef.current) {
       inputRef.current.value = '';
@@ -1476,8 +1449,8 @@ export default function Controls() {
    */
   if (!sheet) {
     return (
-      <section className="rounded-2xl border border-slate-800/70 bg-slate-900/60 p-5">
-        <div className="mb-5 flex flex-wrap gap-2">
+      <section className="rounded-2xl border border-slate-800/70 bg-slate-900/60 p-4">
+        <div className="mb-3 flex flex-wrap gap-2">
           <StepBadge
             number="1"
             label="Sheet"
@@ -1495,166 +1468,61 @@ export default function Controls() {
           />
         </div>
 
-        <div className="mb-5">
-          <h2 className="text-2xl font-semibold text-white">
+        <div className="mb-3">
+          <h2 className="text-xl font-semibold text-white">
             Upload Music Sheet
           </h2>
+        </div>
 
-          {selectedInstrument && (
-            <p className="mt-1 text-sm text-slate-400">
-              {selectedInstrument.name}
-            </p>
+        <div className="mb-3 rounded-xl border border-slate-800/70 p-3">
+          <InstrumentPicker
+            selectedInstrument={instrument}
+            onSelect={setInstrument}
+          />
+        </div>
+
+        <div className="rounded-xl border border-slate-800/70 p-4">
+          <label className="mb-2 block text-sm font-medium text-slate-300">
+            PNG or JPG
+          </label>
+
+          <input
+            ref={inputRef}
+            type="file"
+            accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+            onChange={(e) => {
+              setSelectedFile(
+                e.target.files?.[0] ||
+                null,
+              );
+
+              setError('');
+            }}
+            className="mb-3 block w-full text-sm text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-500 file:px-3 file:py-2 file:text-white"
+          />
+
+          {selectedFile && (
+            <div className="mb-3 rounded-lg bg-slate-950/50 px-3 py-2 text-sm text-slate-300">
+              {selectedFile.name}
+            </div>
           )}
-        </div>
-
-        <div className="mb-4 flex gap-1 rounded-lg bg-slate-950/50 p-1">
-          <button
-            type="button"
-            onClick={() => setUploadMode('device')}
-            className={`flex-1 rounded-md px-3 py-1.5 text-sm font-medium transition ${uploadMode === 'device'
-              ? 'bg-indigo-500 text-white'
-              : 'text-slate-400 hover:text-slate-200'
-              }`}
-          >
-            New Upload
-          </button>
 
           <button
-            type="button"
-            onClick={() => setUploadMode('library')}
-            className={`flex-1 rounded-md px-3 py-1.5 text-sm font-medium transition ${uploadMode === 'library'
-              ? 'bg-indigo-500 text-white'
-              : 'text-slate-400 hover:text-slate-200'
-              }`}
+            onClick={onUpload}
+            disabled={
+              uploadBusy ||
+              !selectedFile ||
+              !instrument
+            }
+            className="w-full rounded-lg bg-indigo-500 px-4 py-3 font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            Your Files
-          </button>
-        </div>
-
-        {uploadMode === 'library' ? (
-          <div className="rounded-xl border border-slate-800/70 p-4">
-            {libraryLoading && (
-              <div className="flex flex-col items-center justify-center py-8">
-                <div className="mb-3 h-6 w-6 animate-spin rounded-full border-2 border-slate-700 border-t-indigo-400" />
-                <p className="text-xs text-slate-500">
-                  Loading…
-                </p>
-              </div>
-            )}
-
-            {!libraryLoading && libraryError && (
-              <div className="rounded-lg border border-rose-500/20 bg-rose-500/10 p-3 text-xs text-rose-200">
-                {libraryError}
-              </div>
-            )}
-
-            {!libraryLoading && !libraryError && (
-              <>
-                {librarySheets.length === 0 && (
-                  <p className="mb-3 text-xs text-slate-500">
-                    No files yet — switch to "New Upload" to
-                    add your first sheet.
-                  </p>
-                )}
-
-                <div className="max-h-72 space-y-0.5 overflow-y-auto">
-                  {groupSheetsByInstrument(librarySheets).map(
-                    (group) => (
-                      <SheetFolder
-                        key={group.instrument?.id || 'other'}
-                        label={group.instrument?.name || 'Other'}
-                        sheets={group.sheets}
-                        defaultOpen={group.sheets.some(
-                          (item) =>
-                            item.sheet_id === sheet?.sheet_id,
-                        )}
-                        renderItem={(item) => (
-                          <button
-                            key={item.sheet_id}
-                            type="button"
-                            onClick={() =>
-                              onSelectLibrarySheet(
-                                item.sheet_id,
-                              )
-                            }
-                            disabled={
-                              loadingLibrarySheetId ===
-                              item.sheet_id
-                            }
-                            className="w-full rounded-lg border border-slate-800/70 bg-slate-900/50 p-3 text-left transition hover:border-slate-700 disabled:cursor-wait disabled:opacity-60"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="min-w-0 truncate text-sm font-medium text-white">
-                                {item.filename}
-                              </span>
-
-                              <span className="shrink-0 rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-400">
-                                {item.difficulty_label ||
-                                  'Beginner'}
-                              </span>
-                            </div>
-
-                            <p className="mt-1 text-xs text-slate-500">
-                              {item.notes_count} notes ·{' '}
-                              {Number(
-                                item.duration_seconds,
-                              ).toFixed(1)}
-                              s
-                              {loadingLibrarySheetId ===
-                                item.sheet_id &&
-                                ' · Loading…'}
-                            </p>
-                          </button>
-                        )}
-                      />
-                    ),
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        ) : (
-          <div className="rounded-xl border border-slate-800/70 p-4">
-            <label className="mb-2 block text-sm font-medium text-slate-300">
-              PNG or JPG
-            </label>
-
-            <input
-              ref={inputRef}
-              type="file"
-              accept=".png,.jpg,.jpeg,image/png,image/jpeg"
-              onChange={(e) => {
-                setSelectedFile(
-                  e.target.files?.[0] ||
-                  null,
-                );
-
-                setError('');
-              }}
-              className="mb-3 block w-full text-sm text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-500 file:px-3 file:py-2 file:text-white"
-            />
-
-            {selectedFile && (
-              <div className="mb-3 rounded-lg bg-slate-950/50 px-3 py-2 text-sm text-slate-300">
-                {selectedFile.name}
-              </div>
-            )}
-
-            <button
-              onClick={onUpload}
-              disabled={
-                uploadBusy ||
-                !selectedFile ||
-                !instrument
-              }
-              className="w-full rounded-lg bg-indigo-500 px-4 py-3 font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {uploadBusy
-                ? 'Converting...'
+            {uploadBusy
+              ? 'Converting...'
+              : !instrument
+                ? 'Choose an instrument first'
                 : 'Upload & Convert'}
-            </button>
-          </div>
-        )}
+          </button>
+        </div>
       </section>
     );
   }
@@ -1887,72 +1755,81 @@ export default function Controls() {
    */
   if (!tempoConfirmed) {
     return (
-      <div className="flex flex-wrap items-center gap-4 rounded-2xl border border-slate-800/70 bg-slate-900/60 px-4 py-3">
-        <div className="flex items-center gap-1.5">
-          <StepBadge
-            number="1"
-            label="Sheet"
-            done
-          />
+      <div className="flex flex-col gap-2 rounded-2xl border border-slate-800/70 bg-slate-900/60 px-4 py-3">
+        {sheetNotice && (
+          <div className="rounded-lg border border-sky-400/20 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-200">
+            {sheetNotice}
+          </div>
+        )}
 
-          <StepBadge
-            number="2"
-            label="Tempo"
-            active
-          />
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="flex items-center gap-1.5">
+            <StepBadge
+              number="1"
+              label="Sheet"
+              done
+            />
 
-          <StepBadge
-            number="3"
-            label="Practice"
-          />
-        </div>
+            <StepBadge
+              number="2"
+              label="Tempo"
+              active
+            />
 
-        <div className="hidden shrink-0 text-sm text-slate-400 sm:block">
-          {selectedInstrument?.name || 'Instrument'} ·{' '}
-          {timeSignature.label}
-        </div>
+            <StepBadge
+              number="3"
+              label="Practice"
+            />
+          </div>
 
-        <div className="flex min-w-[220px] flex-1 items-center gap-3">
-          <span className="shrink-0 text-2xl font-bold tabular-nums text-white">
-            {tempo}
-          </span>
+          <div className="hidden shrink-0 text-sm text-slate-400 sm:block">
+            {selectedInstrument?.name || 'Instrument'} ·{' '}
+            {timeSignature.label}
+          </div>
 
-          <span className="shrink-0 text-xs text-slate-500">
-            BPM
-          </span>
+          <div className="flex min-w-[220px] flex-1 items-center gap-3">
+            <span className="shrink-0 text-2xl font-bold tabular-nums text-white">
+              {tempo}
+            </span>
 
-          <input
-            type="range"
-            min="40"
-            max="200"
-            value={tempo}
-            onChange={(e) =>
-              setTempo(
-                Number(
-                  e.target.value,
-                ),
-              )
-            }
-            className="w-full"
-          />
-        </div>
+            <span className="shrink-0 text-xs text-slate-500">
+              BPM
+            </span>
 
-        <div className="flex shrink-0 items-center gap-3">
-          <button
-            onClick={() =>
-              setTempoConfirmed(true)
-            }
-            className="rounded-lg bg-indigo-500 px-4 py-2 font-semibold text-white transition hover:bg-indigo-400"
-          >
-            Confirm Tempo
-          </button>
+            <input
+              type="range"
+              min="40"
+              max="200"
+              value={tempo}
+              onChange={(e) =>
+                setTempo(
+                  Number(
+                    e.target.value,
+                  ),
+                )
+              }
+              className="w-full"
+            />
+          </div>
 
-          <button
-            onClick={onChangeSheet}
-            className="text-sm font-medium text-slate-500 transition hover:text-slate-300"
-          >
-            Change Sheet
-          </button>
+          <div className="flex shrink-0 items-center gap-3">
+            <button
+              onClick={() => {
+                setTempoConfirmed(true);
+                setSheetNotice(null);
+              }}
+              className="rounded-lg bg-indigo-500 px-4 py-2 font-semibold text-white transition hover:bg-indigo-400"
+            >
+              Confirm Tempo
+            </button>
+
+            <button
+              onClick={onChangeSheet}
+              className="text-sm font-medium text-slate-500 transition hover:text-slate-300"
+            >
+              Change Sheet
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -1969,6 +1846,12 @@ export default function Controls() {
 
   return (
     <div className="flex flex-col gap-3 rounded-2xl border border-slate-800/70 bg-slate-900/60 px-4 py-3">
+      {sheetNotice && (
+        <div className="rounded-lg border border-sky-400/20 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-200">
+          {sheetNotice}
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex items-center gap-1.5">
           <StepBadge

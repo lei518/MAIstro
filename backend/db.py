@@ -163,9 +163,11 @@ class Database:
                     """
                 )
 
-            # instrument: which instrument was selected when this
-            # sheet was uploaded — used to file it into a folder in
-            # the sheet library (Flute / Clarinet / Alto Saxophone).
+            # instrument: which instrument was selected the FIRST
+            # time this sheet was uploaded. Kept for historical
+            # reference only — folder membership is now tracked by
+            # sheet_instruments below, since the same sheet can
+            # legitimately be practiced on more than one instrument.
             if "instrument" not in sheet_columns:
                 conn.execute(
                     """
@@ -178,6 +180,45 @@ class Database:
                 """
                 CREATE INDEX IF NOT EXISTS idx_sheets_content_hash
                 ON sheets(content_hash)
+                """
+            )
+
+            # --------------------------------------------------------
+            # SHEET <-> INSTRUMENT ASSOCIATIONS
+            #
+            # A sheet can be uploaded once and later reused under a
+            # different instrument (e.g. a flute player and a
+            # clarinet player both practicing "Ode to Joy"). Each
+            # (sheet, instrument) pairing that's ever been used gets
+            # recorded here, so the sheet shows up in every relevant
+            # instrument's folder in the library — not just the one
+            # it happened to be uploaded under first.
+            # --------------------------------------------------------
+
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sheet_instruments (
+                    sheet_id TEXT NOT NULL,
+                    instrument TEXT NOT NULL,
+                    first_used_at TEXT NOT NULL,
+                    PRIMARY KEY (sheet_id, instrument),
+                    FOREIGN KEY(sheet_id) REFERENCES sheets(sheet_id)
+                );
+                """
+            )
+
+            # One-time backfill for sheets that predate this table,
+            # using each sheet's original instrument column so
+            # nothing disappears from the library after upgrading.
+            # INSERT OR IGNORE makes this safe to run on every
+            # startup — already-backfilled sheets are skipped.
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO sheet_instruments (
+                    sheet_id, instrument, first_used_at
+                )
+                SELECT sheet_id, instrument, uploaded_at
+                FROM sheets
                 """
             )
 
@@ -280,6 +321,84 @@ class Database:
 
             return dict(row) if row else None
 
+    def register_sheet_instrument(
+        self,
+        sheet_id: str,
+        instrument: str,
+        timestamp: str,
+    ) -> bool:
+        """
+        Records that a sheet has been used with a given instrument,
+        so it shows up in that instrument's library folder too.
+        Safe to call every time a sheet is uploaded/reused — the
+        (sheet_id, instrument) pair is only ever recorded once.
+
+        Returns True if this was a NEW association (didn't already
+        exist), False if it was already registered.
+        """
+
+        with self.connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT OR IGNORE INTO sheet_instruments (
+                    sheet_id, instrument, first_used_at
+                )
+                VALUES (?, ?, ?)
+                """,
+                (sheet_id, instrument, timestamp),
+            )
+
+            return cursor.rowcount > 0
+
+    def remove_sheet_instrument(
+        self,
+        sheet_id: str,
+        instrument: str,
+    ) -> tuple[bool, int]:
+        """
+        Un-files a sheet from one instrument's library folder —
+        removes only the (sheet_id, instrument) association. Never
+        touches the sheets or sessions tables, so this can't fail
+        on a foreign key constraint and never risks practice
+        history, unlike deleting a sheet outright.
+
+        If this was the sheet's only remaining instrument
+        association, the sheet simply stops appearing in the
+        library (list_sheets() joins on this table) — the
+        underlying sheet row and any sessions against it are left
+        completely intact. Re-uploading the same file later will
+        find it again via the content hash and re-file it.
+
+        Returns (removed, remaining_count). removed is True only if
+        a matching (sheet_id, instrument) row actually existed and
+        was deleted — False means nothing matched (e.g. it was
+        already removed, or the instrument value didn't match what
+        was stored), which the remaining count alone can't tell you
+        since it looks identical either way.
+        """
+
+        with self.connect() as conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM sheet_instruments
+                WHERE sheet_id=? AND instrument=?
+                """,
+                (sheet_id, instrument),
+            )
+
+            removed = cursor.rowcount > 0
+
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS count
+                FROM sheet_instruments
+                WHERE sheet_id=?
+                """,
+                (sheet_id,),
+            ).fetchone()
+
+            return removed, (row["count"] if row else 0)
+
     def list_sheets(
         self,
         limit: int = 200,
@@ -288,22 +407,30 @@ class Database:
         Lightweight listing for the sheet library — deliberately
         excludes musicxml_data and notes_json (large blobs not
         needed until a specific sheet is actually selected).
+
+        Joins against sheet_instruments rather than reading
+        sheets.instrument directly, so a sheet that's been used
+        with more than one instrument produces one row per
+        instrument — it shows up in every folder it belongs in,
+        not just the one it was originally uploaded under.
         """
 
         with self.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT
-                    sheet_id,
-                    filename,
-                    notes_count,
-                    duration_seconds,
-                    difficulty_score,
-                    difficulty_label,
-                    instrument,
-                    uploaded_at
-                FROM sheets
-                ORDER BY uploaded_at DESC
+                    sh.sheet_id,
+                    sh.filename,
+                    sh.notes_count,
+                    sh.duration_seconds,
+                    sh.difficulty_score,
+                    sh.difficulty_label,
+                    si.instrument,
+                    sh.uploaded_at
+                FROM sheets sh
+                JOIN sheet_instruments si
+                    ON si.sheet_id = sh.sheet_id
+                ORDER BY sh.uploaded_at DESC
                 LIMIT ?
                 """,
                 (limit,),

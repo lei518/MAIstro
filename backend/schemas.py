@@ -57,6 +57,31 @@ class SheetListItem(BaseModel):
     uploaded_at: str
 
 
+class RegisterInstrumentRequest(BaseModel):
+    """Body for POST /sheet/{sheet_id}/register-instrument."""
+
+    instrument: str = "flute"
+
+
+class RegisterInstrumentResponse(BaseModel):
+    sheet_id: str
+    instrument: str
+    newly_registered: bool = False
+
+
+class RemoveInstrumentResponse(BaseModel):
+    sheet_id: str
+    instrument: str
+    # False means nothing was actually removed — the sheet was
+    # already not associated with this instrument. The frontend
+    # should treat this as worth flagging, not a silent success.
+    removed: bool
+    # How many instrument folders this sheet still belongs to after
+    # the removal — 0 means it no longer appears in the library at
+    # all, though the sheet and any practice history are untouched.
+    remaining_instrument_count: int
+
+
 class SheetMetadataResponse(BaseModel):
     sheet_id: str
     filename: str

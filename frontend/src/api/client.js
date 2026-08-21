@@ -50,21 +50,47 @@ export async function listSheets() {
 }
 
 /**
+ * Un-files a sheet from one instrument's library folder. Doesn't
+ * touch the sheet's content or any practice history — only removes
+ * it from that specific instrument's folder. If it was the sheet's
+ * last folder, it simply stops appearing in the library.
+ */
+export async function removeSheetInstrument(sheetId, instrument) {
+  const { data } = await api.delete(
+    `/sheet/${sheetId}/instrument/${instrument}`,
+  );
+  return data;
+}
+
+/**
  * Load a previously uploaded sheet for practice.
  *
  * The backend splits sheet data across two endpoints (metadata,
  * and the MusicXML payload itself) — this merges both into a
  * single object shaped exactly like uploadSheet()'s response, so
  * the caller can pass it straight to the store either way.
+ *
+ * Pass `instrument` when the sheet is being selected for practice
+ * with a specific instrument (as opposed to just inspecting it) —
+ * this registers that (sheet, instrument) pairing on the backend,
+ * so the sheet shows up in that instrument's library folder too,
+ * even if it was originally uploaded under a different one.
+ *
+ * Registration is deliberately best-effort and kept OUT of the
+ * critical path: it runs after the sheet itself has already loaded
+ * successfully, in its own try/catch. If it fails for any reason —
+ * including an older backend that doesn't have this route yet —
+ * the sheet still loads normally instead of the whole selection
+ * silently breaking.
  */
-export async function loadSheet(sheetId) {
+export async function loadSheet(sheetId, instrument) {
   const [{ data: metadata }, { data: xmlPayload }] =
     await Promise.all([
       api.get(`/sheet/${sheetId}`),
       api.get(`/sheet/${sheetId}/musicxml`),
     ]);
 
-  return {
+  const sheet = {
     sheet_id: metadata.sheet_id,
     filename: metadata.filename,
     notes_count: metadata.notes_count,
@@ -79,6 +105,31 @@ export async function loadSheet(sheetId) {
     notes: metadata.notes,
     timestamp: metadata.uploaded_at,
   };
+
+  let newlyRegisteredInstrument = false;
+
+  if (instrument) {
+    try {
+      const { data: registration } = await api.post(
+        `/sheet/${sheetId}/register-instrument`,
+        { instrument },
+      );
+
+      newlyRegisteredInstrument = Boolean(
+        registration?.newly_registered,
+      );
+    } catch (err) {
+      // Non-fatal — the sheet already loaded above. Most likely
+      // cause is the backend not having this route yet.
+      console.warn(
+        'Could not register instrument association ' +
+        '(sheet still loaded normally):',
+        err,
+      );
+    }
+  }
+
+  return { sheet, newlyRegisteredInstrument };
 }
 
 /**

@@ -159,7 +159,11 @@ export default function Sidebar() {
                     <div className="flex-1 overflow-y-auto">
                         {activePanel === 'history' && <PracticeHistoryPanel />}
 
-                        {activePanel === 'files' && <SheetLibrary />}
+                        {activePanel === 'files' && (
+                            <SheetLibrary
+                                onSheetSelected={() => setActivePanel(null)}
+                            />
+                        )}
                     </div>
                 </div>
             </div>

@@ -909,6 +909,77 @@ export default function ScoreViewer() {
     scoreTimeline.beatType,
   ]);
 
+  // OSMD's own `autoResize` option only re-lays-out the score when
+  // the browser WINDOW itself resizes — it has no way to notice
+  // this container merely getting narrower/wider because a sibling
+  // element (like the sidebar) pushed it around via CSS. That's why
+  // the notation would shrink when the sidebar opened but never
+  // grow back when it closed: nothing ever told OSMD the container
+  // had changed size again. A ResizeObserver watches the actual
+  // element instead, so it reacts correctly to any width change
+  // regardless of what caused it.
+  useEffect(() => {
+    const scrollBox = scrollRef.current;
+
+    if (!scrollBox) return undefined;
+
+    let lastWidth = scrollBox.clientWidth;
+    let debounceTimer = null;
+
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+
+      if (!entry) return;
+
+      const nextWidth = entry.contentRect.width;
+
+      // Ignore pure height changes (e.g. content growing taller) —
+      // only a real width change means OSMD needs to re-lay-out.
+      if (Math.abs(nextWidth - lastWidth) < 1) return;
+
+      lastWidth = nextWidth;
+
+      if (debounceTimer) {
+        window.clearTimeout(debounceTimer);
+      }
+
+      // Debounced so the many intermediate resize events fired
+      // during the sidebar's CSS width transition don't each
+      // trigger their own re-render — only the final settled
+      // width does.
+      debounceTimer = window.setTimeout(() => {
+        const osmd = osmdRef.current;
+
+        if (!osmd) return;
+
+        osmd.render();
+
+        // Also nudge OSMD's own autoResize handler (registered
+        // because of the autoResize:true option) via a synthetic
+        // window resize event — belt-and-suspenders in case it
+        // does additional internal bookkeeping beyond a plain
+        // render() call that we'd otherwise miss.
+        window.dispatchEvent(new Event('resize'));
+
+        // A fresh render regenerates the note DOM elements, which
+        // shifts where the practice cursor indicator needs to
+        // point — re-sync it so it doesn't end up pointing at a
+        // stale position.
+        refreshCursorVisual(50);
+      }, 200);
+    });
+
+    observer.observe(scrollBox);
+
+    return () => {
+      if (debounceTimer) {
+        window.clearTimeout(debounceTimer);
+      }
+
+      observer.disconnect();
+    };
+  }, []);
+
   useEffect(() => {
     practiceBusyRef.current = practiceBusy;
 
@@ -1093,7 +1164,7 @@ export default function ScoreViewer() {
   }
 
   return (
-    <section className="flex h-full min-h-0 flex-col rounded-2xl border border-slate-800/70 bg-slate-900/40 p-3">
+    <section className="flex h-full min-h-0 min-w-0 flex-col rounded-2xl border border-slate-800/70 bg-slate-900/40 p-3">
       <div className="mb-1.5 flex shrink-0 items-center justify-between">
         <h2 className="text-sm font-semibold text-slate-400">
           Score
@@ -1114,7 +1185,7 @@ export default function ScoreViewer() {
 
       <div
         ref={scrollRef}
-        className="relative w-full min-h-[280px] flex-1 overflow-y-auto overflow-x-hidden rounded-xl border border-slate-800/50 bg-white"
+        className="relative w-full min-w-0 min-h-[280px] flex-1 overflow-y-auto overflow-x-hidden rounded-xl border border-slate-800/50 bg-white"
       >
         <div
           ref={containerRef}

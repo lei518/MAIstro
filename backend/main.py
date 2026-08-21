@@ -23,6 +23,9 @@ from .model import (
 from .schemas import (
     EndSessionResponse,
     HealthResponse,
+    RegisterInstrumentRequest,
+    RegisterInstrumentResponse,
+    RemoveInstrumentResponse,
     SessionStartResponse,
     SheetListItem,
     SheetMetadataResponse,
@@ -262,6 +265,17 @@ async def upload_sheet(
             existing_sheet["musicxml_data"]
         )
 
+        # Record this (sheet, instrument) pairing even on a
+        # duplicate hit — re-uploading a known sheet under a
+        # different instrument means it should now also show up in
+        # that instrument's library folder, not just the one it
+        # was originally filed under.
+        db.register_sheet_instrument(
+            existing_sheet["sheet_id"],
+            normalized_instrument,
+            utc_now_iso(),
+        )
+
         return SheetUploadResponse(
             sheet_id=existing_sheet["sheet_id"],
             filename=existing_sheet["filename"],
@@ -292,9 +306,9 @@ async def upload_sheet(
             notes=existing_analysis["notes"],
             timestamp=existing_sheet["uploaded_at"],
             is_duplicate=True,
-            instrument=existing_sheet.get(
-                "instrument", "flute"
-            ),
+            # This request's instrument, not necessarily the one
+            # the sheet was originally uploaded under.
+            instrument=normalized_instrument,
         )
 
     sheet_id = str(uuid4())
@@ -334,6 +348,10 @@ async def upload_sheet(
             "notes_json": analysis["notes_json"],
             "uploaded_at": uploaded_at,
         }
+    )
+
+    db.register_sheet_instrument(
+        sheet_id, normalized_instrument, uploaded_at
     )
 
     (
@@ -428,6 +446,91 @@ def get_sheet(
             {},
         ),
         instrument=sheet.get("instrument", "flute"),
+    )
+
+
+@app.post(
+    "/sheet/{sheet_id}/register-instrument",
+    response_model=RegisterInstrumentResponse,
+)
+def register_sheet_instrument(
+    sheet_id: str,
+    payload: RegisterInstrumentRequest,
+) -> RegisterInstrumentResponse:
+    """
+    Records that a sheet has been selected for practice with a
+    given instrument. Selecting a sheet from the library (rather
+    than uploading it) never went through /upload-sheet, so without
+    this the association was never recorded — the sheet would only
+    ever show up in whichever instrument's folder it happened to be
+    uploaded under first, even if it's since been used with others.
+    """
+
+    sheet = db.get_sheet(sheet_id)
+
+    if not sheet:
+        raise HTTPException(
+            status_code=404,
+            detail="Sheet not found",
+        )
+
+    normalized_instrument = normalize_instrument(
+        payload.instrument
+    )
+
+    was_new = db.register_sheet_instrument(
+        sheet_id, normalized_instrument, utc_now_iso()
+    )
+
+    return RegisterInstrumentResponse(
+        sheet_id=sheet_id,
+        instrument=normalized_instrument,
+        newly_registered=was_new,
+    )
+
+
+@app.delete(
+    "/sheet/{sheet_id}/instrument/{instrument}",
+    response_model=RemoveInstrumentResponse,
+)
+def remove_sheet_instrument(
+    sheet_id: str,
+    instrument: str,
+) -> RemoveInstrumentResponse:
+    """
+    Un-files a sheet from one instrument's library folder. Only
+    touches the sheet_instruments join table — never the sheet
+    itself or any practice sessions against it, so this can't fail
+    on a foreign key and can't lose practice history. If this was
+    the sheet's last instrument association, it simply stops
+    appearing in the library; nothing about the sheet is deleted.
+    """
+
+    sheet = db.get_sheet(sheet_id)
+
+    if not sheet:
+        raise HTTPException(
+            status_code=404,
+            detail="Sheet not found",
+        )
+
+    normalized_instrument = normalize_instrument(instrument)
+
+    removed, remaining = db.remove_sheet_instrument(
+        sheet_id, normalized_instrument
+    )
+
+    print(
+        f"[remove-instrument] sheet_id={sheet_id} "
+        f"instrument={normalized_instrument} "
+        f"removed={removed} remaining={remaining}"
+    )
+
+    return RemoveInstrumentResponse(
+        sheet_id=sheet_id,
+        instrument=normalized_instrument,
+        removed=removed,
+        remaining_instrument_count=remaining,
     )
 
 
