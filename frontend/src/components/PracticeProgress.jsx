@@ -79,7 +79,7 @@ export default function PracticeProgress() {
       setElapsedBeats(nextElapsedBeats);
 
       const scoreState = getScoreStateAtBeat(
-        timeline,
+        clock.timeline || timeline,
         nextElapsedBeats,
       );
 
@@ -113,6 +113,12 @@ export default function PracticeProgress() {
         totalBeats,
         tempo: eventTempo,
         startPerformanceMs,
+        // A Targeted Practice session carries its own stitched
+        // timeline (see Controls.jsx buildTargetedTimeline) so beat
+        // -> measure mapping reflects the jumped-together segments
+        // instead of the full piece. A normal session/reference
+        // playback omits it, falling back to the full-piece one.
+        timeline: event?.detail?.timeline || timeline,
       };
 
       setElapsedBeats(0);
@@ -262,7 +268,12 @@ export default function PracticeProgress() {
     };
   }, [timeline, tempo]);
 
-  const totalBeats = timeline.totalBeats;
+  // While a Targeted Practice session is live, show progress
+  // through its stitched timeline (jumped-together segments) rather
+  // than the full piece — see handlePracticeStart above.
+  const activeTimeline = clockRef.current?.timeline || timeline;
+
+  const totalBeats = activeTimeline.totalBeats;
 
   const clampedElapsedBeats = Math.min(
     elapsedBeats,
@@ -278,7 +289,7 @@ export default function PracticeProgress() {
       : 0;
 
   const scoreState = getScoreStateAtBeat(
-    timeline,
+    activeTimeline,
     clampedElapsedBeats,
   );
 
@@ -338,7 +349,9 @@ export default function PracticeProgress() {
           <span>
             {scoreComplete
               ? 'Complete'
-              : `Measure ${scoreState.measureNumber}/${timeline.totalMeasures}`}
+              : activeTimeline.isTargeted
+                ? `Measure ${scoreState.measureNumber} (targeted practice)`
+                : `Measure ${scoreState.measureNumber}/${activeTimeline.totalMeasures}`}
           </span>
 
           <span>

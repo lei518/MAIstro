@@ -129,6 +129,35 @@ class StartSessionRequest(BaseModel):
         "alto_sax_eb",
     ] = "flute"
 
+    # Targeted Practice scope, set when this session is re-practicing
+    # a subset of the piece after a previous Practice Result.
+    #
+    # {
+    #   "mode": "range" | "measures",
+    #   "measures": [7, 12, 18],  # only present for "measures" mode
+    #   "segments": [
+    #     {"start_measure": 7, "end_measure": 7},
+    #     {"start_measure": 12, "end_measure": 12},
+    #     {"start_measure": 18, "end_measure": 18},
+    #   ],
+    # }
+    #
+    # `segments` is the maximal-contiguous-run grouping of whichever
+    # measures were picked (a "range" is always one segment; a
+    # manual pick of non-adjacent measures becomes one segment per
+    # measure, adjacent picks merge into a single segment) — see
+    # scoreTimeline.js resolvePracticeSegments on the frontend. The
+    # WS session plays these back-to-back with no gap and jumps
+    # straight from one to the next, skipping everything in between
+    # (see practice_ws / resolve_targeted_elapsed).
+    #
+    # For "measures" mode, the follow-up stats are additionally
+    # filtered down to exactly the picked `measures` — playing
+    # through connecting notes within a merged segment doesn't count
+    # for or against the score (see get_stats /
+    # note_indices_for_measures).
+    target_scope: Optional[dict[str, Any]] = None
+
 
 class SessionStartResponse(BaseModel):
     session_id: str
@@ -154,6 +183,9 @@ class StatsResponse(BaseModel):
     started_at: str
     ended_at: Optional[str]
     recent_mistakes: list[dict[str, Any]] = Field(
+        default_factory=list
+    )
+    difficult_measures: list[dict[str, Any]] = Field(
         default_factory=list
     )
 

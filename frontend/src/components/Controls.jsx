@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import PracticeProgress from './PracticeProgress.jsx';
 import {
   buildScoreTimeline,
+  buildTargetedTimeline,
   getScoreStateAtBeat,
+  resolvePracticeSegments,
 } from '../utils/scoreTimeline.js';
 import {
   endSession,
@@ -15,6 +17,7 @@ import { useMaistroStore } from '../store.js';
 import { getInstrument } from '../constants/instruments.js';
 import Popover from './Popover.jsx';
 import InstrumentPicker from './InstrumentPicker.jsx';
+import PracticeResultModal from './PracticeResultModal.jsx';
 import {
   statusFromPitch,
   getWrittenNote,
@@ -461,6 +464,7 @@ export default function Controls() {
     practicePaused,
     audioSource,
     stats,
+    resultModalOpen,
     error,
     instrument,
     isPlaying,
@@ -475,6 +479,8 @@ export default function Controls() {
     setSheetNotice,
     setSession,
     setStats,
+    closeResultModal,
+    setPreviewMeasures,
     setWsStatus,
     setError,
     setUploadBusy,
@@ -623,7 +629,9 @@ export default function Controls() {
     }
   }
 
-  async function openBackendPracticeSession() {
+  async function openBackendPracticeSession(
+    targetScope = null,
+  ) {
     if (!instrument) {
       throw new Error(
         'No instrument selected.',
@@ -639,6 +647,8 @@ export default function Controls() {
           enableMetronome,
         enable_feedback:
           enableFeedback,
+        target_scope:
+          targetScope || undefined,
       });
 
     setSession(newSession);
@@ -765,13 +775,20 @@ export default function Controls() {
     });
   }
 
-  async function startMetronomeLoop() {
+  // `timeline` is either the full-piece scoreTimeline (normal
+  // practice) or a synthetic, stitched-together timeline covering
+  // only a Targeted Practice selection (see buildTargetedTimeline).
+  // Either way it's played back start-to-finish at beat 0..
+  // totalBeats with no further offsetting — a targeted timeline's
+  // measures are already back-to-back in the order they should be
+  // played/jumped through, so this function never needs to know
+  // it's looking at anything other than "the piece to play."
+  async function startMetronomeLoop(
+    timeline = scoreTimeline,
+  ) {
     stopMetronomeLoop();
 
-    if (
-      scoreTimeline.totalBeats <=
-      0
-    ) {
+    if (timeline.totalBeats <= 0) {
       throw new Error(
         'MAIstro could not calculate the score duration.',
       );
@@ -797,7 +814,7 @@ export default function Controls() {
 
     const wholeBeatCount =
       Math.ceil(
-        scoreTimeline.totalBeats -
+        timeline.totalBeats -
         0.000001,
       );
 
@@ -811,7 +828,7 @@ export default function Controls() {
 
       const scoreState =
         getScoreStateAtBeat(
-          scoreTimeline,
+          timeline,
           scoreBeat,
         );
 
@@ -855,14 +872,13 @@ export default function Controls() {
 
     const completionAudioTime =
       startAudioTime +
-      scoreTimeline.totalBeats *
+      timeline.totalBeats *
       secondsPerBeat;
 
     schedulePracticeEvent(
       'maistro:score-complete',
       {
-        totalBeats:
-          scoreTimeline.totalBeats,
+        totalBeats: timeline.totalBeats,
         tempo,
       },
       completionAudioTime,
@@ -872,13 +888,15 @@ export default function Controls() {
     return {
       startAudioTime,
       startPerformanceMs,
-      totalBeats:
-        scoreTimeline.totalBeats,
+      totalBeats: timeline.totalBeats,
       tempo,
-      beatType:
-        scoreTimeline.beatType,
-      timeSignature:
-        scoreTimeline.timeSignature,
+      beatType: timeline.beatType,
+      timeSignature: timeline.timeSignature,
+      // Carried through to PracticeProgress/ScoreViewer via the
+      // maistro:practice-start event detail, so their own beat ->
+      // measure/cursor mapping uses this same stitched timeline
+      // instead of the full-piece one.
+      timeline,
     };
   }
 
@@ -1171,7 +1189,10 @@ export default function Controls() {
     );
   }
 
-  async function onStartWithCountIn() {
+  async function onStartWithCountIn({
+    targetScope = null,
+    timeline = scoreTimeline,
+  } = {}) {
     if (!sheet?.sheet_id) {
       setError(
         'Upload and convert a music sheet first.',
@@ -1259,12 +1280,16 @@ export default function Controls() {
       setCountInNumber(null);
       setCountInBusy(false);
 
-      await openBackendPracticeSession();
+      await openBackendPracticeSession(
+        targetScope,
+      );
 
       setPracticeBusy(true);
 
       const practiceClock =
-        await startMetronomeLoop();
+        await startMetronomeLoop(
+          timeline,
+        );
 
       window.dispatchEvent(
         new CustomEvent(
@@ -1285,6 +1310,85 @@ export default function Controls() {
         err.message,
       );
     }
+  }
+
+  // ----------------------------------------------------------------
+  // Targeted Practice
+  //
+  // Entry point for every option in the post-session Targeted
+  // Practice picker. `scope` is either
+  // { mode: 'range', start_measure, end_measure } or
+  // { mode: 'measures', measures: [...] } (recommended and manual
+  // picks both funnel through this shape).
+  //
+  // Both shapes resolve to the same flat, sorted list of measure
+  // numbers, which resolvePracticeSegments groups into maximal
+  // contiguous runs — a manual pick of [5, 10, 15] becomes three
+  // one-measure segments; a range or an adjacent manual pick like
+  // [5, 6, 7] stays a single segment. buildTargetedTimeline then
+  // stitches those segments back-to-back with no gap into a
+  // synthetic timeline that plugs into the exact same beat/cursor
+  // machinery a normal full-piece session uses — the metronome,
+  // score cursor, and progress bar all jump straight from one
+  // segment to the next with no changes of their own required (see
+  // startMetronomeLoop, PracticeProgress.jsx, ScoreViewer.jsx).
+  //
+  // The backend mirrors this with the same segment list (see
+  // measure_time_bounds / resolve_targeted_elapsed in the backend),
+  // so pitch matching during the WS session lines up with whichever
+  // measure is actually sounding at each moment, not a straight
+  // read-through of the original score.
+  async function onStartTargetedPractice(scope) {
+    if (!scope) return;
+
+    closeResultModal();
+
+    const measureNumbers =
+      scope.mode === 'range'
+        ? Array.from(
+          {
+            length:
+              scope.end_measure -
+              scope.start_measure +
+              1,
+          },
+          (_, index) =>
+            scope.start_measure + index,
+        )
+        : [...scope.measures];
+
+    const segments = resolvePracticeSegments(
+      measureNumbers,
+    );
+
+    const targetedTimeline = buildTargetedTimeline(
+      scoreTimeline,
+      segments,
+    );
+
+    if (targetedTimeline.totalBeats <= 0) {
+      setError(
+        'Could not find the selected measures in this sheet.',
+      );
+      return;
+    }
+
+    await onStartWithCountIn({
+      targetScope: {
+        ...scope,
+        segments: segments.map((segment) => ({
+          start_measure: segment.start,
+          end_measure: segment.end,
+        })),
+      },
+      timeline: targetedTimeline,
+    });
+
+    // Keep the selection highlighted on the score for the whole
+    // session — onStartWithCountIn's resetPractice() call clears it
+    // first, so it's set again here once the session is live. See
+    // onEnd for where it gets cleared again.
+    setPreviewMeasures(measureNumbers);
   }
 
   async function onPausePractice() {
@@ -1381,6 +1485,11 @@ export default function Controls() {
       setWsStatus(
         'disconnected',
       );
+      // Clears any Targeted Practice highlight left over from the
+      // session that just ended — the fresh Practice Result modal
+      // (opened by setStats above) sets its own preview as soon as
+      // the musician starts interacting with its picker.
+      setPreviewMeasures(null);
     }
   }
 
@@ -2056,25 +2165,21 @@ export default function Controls() {
         </div>
       </div>
 
-      {(stats || error) && (
+      {error && (
         <div className="flex flex-col gap-2">
-          {stats && (
-            <div className="rounded-lg bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
-              Previous session: {pct(stats.pitch_accuracy)}{' '}
-              accuracy · {stats.mistakes_count ?? 0} mistakes
-              {stats.timing_drift_ms != null
-                ? ` · ${Math.round(stats.timing_drift_ms)}ms drift`
-                : ''}
-            </div>
-          )}
-
-          {error && (
-            <div className="rounded-lg border border-rose-400/20 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-              {String(error)}
-            </div>
-          )}
+          <div className="rounded-lg border border-rose-400/20 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+            {String(error)}
+          </div>
         </div>
       )}
+
+      <PracticeResultModal
+        open={resultModalOpen}
+        stats={stats}
+        totalMeasures={scoreTimeline.totalMeasures}
+        onClose={closeResultModal}
+        onStartTargetedPractice={onStartTargetedPractice}
+      />
     </div>
   );
 }

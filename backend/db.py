@@ -127,6 +127,18 @@ class Database:
                     """
                 )
 
+            # target_scope_json: set when a session is a Targeted
+            # Practice re-run of a subset of the piece (see
+            # StartSessionRequest.target_scope). NULL for a normal,
+            # full-piece session.
+            if "target_scope_json" not in session_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE sessions
+                    ADD COLUMN target_scope_json TEXT
+                    """
+                )
+
             # --------------------------------------------------------
             # SHEETS MIGRATION
             #
@@ -462,6 +474,8 @@ class Database:
             session.get("transposition_semitones", 0)
         )
 
+        target_scope = session.get("target_scope")
+
         with self.connect() as conn:
             conn.execute(
                 """
@@ -473,6 +487,7 @@ class Database:
                     tempo,
                     enable_metronome,
                     enable_feedback,
+                    target_scope_json,
                     started_at
                 )
                 VALUES(
@@ -483,6 +498,7 @@ class Database:
                     :tempo,
                     :enable_metronome,
                     :enable_feedback,
+                    :target_scope_json,
                     :started_at
                 )
                 """,
@@ -490,8 +506,32 @@ class Database:
                     **session,
                     "instrument": instrument,
                     "transposition_semitones": transposition_semitones,
+                    "target_scope_json": (
+                        json.dumps(target_scope)
+                        if target_scope
+                        else None
+                    ),
                 },
             )
+
+    def get_target_scope(
+        self,
+        session: dict[str, Any],
+    ) -> Optional[dict[str, Any]]:
+        """
+        Decode a session's Targeted Practice scope, if any. Returns
+        None for a normal, full-piece session.
+        """
+
+        raw = session.get("target_scope_json")
+
+        if not raw:
+            return None
+
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return None
 
     def get_session(
         self,
@@ -680,28 +720,48 @@ class Database:
     def compute_session_stats(
         self,
         session_id: str,
+        note_index_filter: Optional[set[int]] = None,
     ) -> dict[str, Any]:
+
+        # When a filter is given (Targeted Practice re-scoring a
+        # session that played the full piece but should only be
+        # judged on a handful of measures), restrict both queries to
+        # those note indices. `None` preserves the original,
+        # whole-session behavior for every existing caller.
+        filter_clause = ""
+        filter_params: tuple[Any, ...] = ()
+
+        if note_index_filter is not None:
+            placeholders = ",".join(
+                "?" for _ in note_index_filter
+            )
+            filter_clause = (
+                f" AND note_index IN ({placeholders})"
+            )
+            filter_params = tuple(note_index_filter)
 
         with self.connect() as conn:
             frames = conn.execute(
-                """
+                f"""
                 SELECT
                     cent_diff,
                     confidence
                 FROM pitch_data
                 WHERE session_id=?
                   AND cent_diff IS NOT NULL
+                  {filter_clause}
                 """,
-                (session_id,),
+                (session_id, *filter_params),
             ).fetchall()
 
             mistakes_count = conn.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS c
                 FROM mistakes
                 WHERE session_id=?
+                  {filter_clause}
                 """,
-                (session_id,),
+                (session_id, *filter_params),
             ).fetchone()["c"]
 
             session = conn.execute(
@@ -781,6 +841,43 @@ class Database:
         return [dict(row) for row in rows]
 
     # ============================================================
+    # NOTE <-> MEASURE LOOKUP
+    # ============================================================
+
+    def _note_to_measure(
+        self,
+        sheet: Optional[dict[str, Any]],
+    ) -> dict[int, Any]:
+        notes = decode_notes_json(sheet)
+
+        return {
+            int(note["index"]): note.get("measure")
+            for note in notes
+        }
+
+    def note_indices_for_measures(
+        self,
+        sheet: Optional[dict[str, Any]],
+        measures: list[int],
+    ) -> set[int]:
+        """
+        Inverse of _note_to_measure — every note index that falls
+        within the given measure numbers. Used to filter a session's
+        stats down to a Targeted Practice selection of discrete,
+        non-contiguous measures.
+        """
+
+        wanted = {int(m) for m in measures}
+
+        return {
+            note_index
+            for note_index, measure in self._note_to_measure(
+                sheet
+            ).items()
+            if measure is not None and int(measure) in wanted
+        }
+
+    # ============================================================
     # DIFFICULT MEASURES
     # ============================================================
 
@@ -798,18 +895,7 @@ class Database:
             session["sheet_id"]
         )
 
-        notes = (
-            json.loads(
-                sheet.get("notes_json", "[]")
-            )
-            if sheet
-            else []
-        )
-
-        note_to_measure = {
-            int(note["index"]): note.get("measure")
-            for note in notes
-        }
+        note_to_measure = self._note_to_measure(sheet)
 
         with self.connect() as conn:
             rows = conn.execute(

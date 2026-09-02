@@ -19,6 +19,8 @@ from .model import (
     MusicXMLAnalyzer,
     PitchEstimator,
     expected_note_at_elapsed,
+    measure_time_bounds,
+    resolve_targeted_elapsed,
 )
 from .schemas import (
     EndSessionResponse,
@@ -643,6 +645,7 @@ def start_session(
             "transposition_semitones": INSTRUMENT_TRANSPOSE_SEMITONES[
                 instrument
             ],
+            "target_scope": payload.target_scope,
             "started_at": started_at,
         }
     )
@@ -706,11 +709,48 @@ def get_stats(
             detail="Session not found",
         )
 
-    stats = db.compute_session_stats(session_id)
+    # --------------------------------------------------------
+    # Targeted Practice: a "measures" scope means this session
+    # played the full piece but should only be judged on those
+    # discrete measures. A "range" scope needs no filter here —
+    # the WS loop already only ever recorded frames within that
+    # range, so the raw session data is naturally already scoped.
+    # --------------------------------------------------------
+
+    target_scope = db.get_target_scope(session)
+    note_index_filter = None
+
+    if target_scope and target_scope.get("mode") == "measures":
+        sheet = db.get_sheet(session["sheet_id"])
+
+        note_index_filter = db.note_indices_for_measures(
+            sheet,
+            target_scope.get("measures") or [],
+        )
+
+    stats = db.compute_session_stats(
+        session_id,
+        note_index_filter,
+    )
 
     stats["recent_mistakes"] = (
         db.get_recent_mistakes(session_id)
     )
+
+    difficult = db.difficult_measures(session_id)
+
+    if target_scope and target_scope.get("mode") == "measures":
+        wanted_measures = {
+            int(m) for m in target_scope.get("measures") or []
+        }
+
+        difficult = [
+            item
+            for item in difficult
+            if item["measure"] in wanted_measures
+        ]
+
+    stats["difficult_measures"] = difficult
 
     return StatsResponse(**stats)
 
@@ -1023,6 +1063,35 @@ async def practice_ws(
         sheet
     )
 
+    # --------------------------------------------------------
+    # Targeted Practice: map "elapsed seconds since this WS session
+    # began" through the practiced segments back into the original
+    # score's quarter-time space, so the note lookup below lines up
+    # with wherever the frontend actually jumped playback to — the
+    # backend mirror of buildTargetedTimeline on the frontend, which
+    # stitches the same segments for the metronome/cursor. A normal,
+    # untargeted session has no segments, so resolve_targeted_elapsed
+    # is a no-op passthrough.
+    # --------------------------------------------------------
+
+    target_scope = db.get_target_scope(session)
+    practice_segments = (target_scope or {}).get("segments") or []
+
+    tempo_for_segments = int(session.get("tempo") or 120)
+
+    resolved_segment_bounds: list[tuple[float, float]] = []
+
+    for segment in practice_segments:
+        bounds = measure_time_bounds(
+            notes,
+            tempo_for_segments,
+            int(segment.get("start_measure")),
+            int(segment.get("end_measure")),
+        )
+
+        if bounds:
+            resolved_segment_bounds.append(bounds)
+
     start_monotonic = time.monotonic()
 
     # --------------------------------------------------------
@@ -1082,9 +1151,14 @@ async def practice_ws(
                 if result is None:
                     continue
 
-                elapsed = (
+                raw_elapsed = (
                     time.monotonic()
                     - start_monotonic
+                )
+
+                elapsed = resolve_targeted_elapsed(
+                    resolved_segment_bounds,
+                    raw_elapsed,
                 )
 
                 messages = _build_pitch_messages(
@@ -1203,9 +1277,14 @@ async def practice_ws(
 
                     continue
 
-                elapsed = (
+                raw_elapsed = (
                     time.monotonic()
                     - start_monotonic
+                )
+
+                elapsed = resolve_targeted_elapsed(
+                    resolved_segment_bounds,
+                    raw_elapsed,
                 )
 
                 messages = _build_pitch_messages(

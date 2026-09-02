@@ -669,3 +669,85 @@ def expected_note_at_elapsed(notes: list[dict[str, Any]], elapsed_seconds: float
     if candidate and candidate.get("is_rest"):
         return None
     return candidate
+
+def measure_time_bounds(
+    notes: list[dict[str, Any]],
+    tempo: int,
+    start_measure: int,
+    end_measure: int,
+) -> Optional[tuple[float, float]]:
+    """
+    Convert a [start_measure, end_measure] range (inclusive, using
+    the same measure numbers stored on each note) into a
+    (offset_seconds, range_end_seconds) pair, using the identical
+    quarters-per-second formula expected_note_at_elapsed uses — so a
+    Targeted Practice range seeked on the frontend lines up exactly
+    with what the backend treats as "elapsed" for pitch matching.
+
+    Returns None if no notes fall within the requested range.
+    """
+
+    seconds_per_quarter = 60.0 / max(tempo, 1)
+
+    start_positions = [
+        float(n.get("start_quarter", 0.0))
+        for n in notes
+        if n.get("measure") == start_measure
+    ]
+
+    end_positions = [
+        float(n.get("start_quarter", 0.0))
+        + float(n.get("duration_quarter", 0.0))
+        for n in notes
+        if n.get("measure") == end_measure
+    ]
+
+    if not start_positions or not end_positions:
+        return None
+
+    offset_seconds = min(start_positions) * seconds_per_quarter
+    range_end_seconds = max(end_positions) * seconds_per_quarter
+
+    return offset_seconds, range_end_seconds
+
+def resolve_targeted_elapsed(
+    segment_bounds: list[tuple[float, float]],
+    elapsed_seconds: float,
+) -> float:
+    """
+    Maps "elapsed seconds since the WS session began" through a
+    stitched sequence of Targeted Practice segments back into the
+    original score's quarter-time space, so expected_note_at_elapsed
+    keeps matching the correct note even when non-contiguous
+    measures are being practiced back-to-back with no gap between
+    them — the mirror image of buildTargetedTimeline on the
+    frontend, which stitches the same segments for the metronome,
+    cursor, and progress bar.
+
+    segment_bounds is the list of (offset_seconds, end_seconds)
+    pairs already resolved via measure_time_bounds, in the order the
+    segments are meant to be played. Time within each segment holds
+    on the segment's last note once elapsed_seconds runs past every
+    segment's total duration, matching expected_note_at_elapsed's
+    own "hold the last note" behavior at the end of a normal piece.
+    """
+
+    if not segment_bounds:
+        return elapsed_seconds
+
+    cumulative = 0.0
+
+    for index, (offset_seconds, end_seconds) in enumerate(
+        segment_bounds
+    ):
+        duration = max(0.0, end_seconds - offset_seconds)
+        is_last = index == len(segment_bounds) - 1
+
+        if elapsed_seconds < cumulative + duration or is_last:
+            return offset_seconds + (
+                elapsed_seconds - cumulative
+            )
+
+        cumulative += duration
+
+    return elapsed_seconds

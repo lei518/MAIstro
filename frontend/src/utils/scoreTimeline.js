@@ -521,6 +521,87 @@ export function buildScoreTimeline(musicxml) {
   }
 }
 
+/**
+ * Groups a set of measure numbers into maximal contiguous runs, in
+ * ascending order — e.g. [5, 10, 15] -> [{start:5,end:5},
+ * {start:10,end:10}, {start:15,end:15}], while [5, 6, 7, 10] merges
+ * the adjacent picks into [{start:5,end:7}, {start:10,end:10}].
+ * Used by Targeted Practice to decide where the engine needs to cut
+ * from one measure straight to the next non-adjacent one.
+ */
+export function resolvePracticeSegments(measureNumbers) {
+  const sorted = Array.from(
+    new Set((measureNumbers || []).map(Number)),
+  ).sort((a, b) => a - b);
+
+  const segments = [];
+
+  sorted.forEach((number) => {
+    const last = segments[segments.length - 1];
+
+    if (last && number === last.end + 1) {
+      last.end = number;
+    } else {
+      segments.push({ start: number, end: number });
+    }
+  });
+
+  return segments;
+}
+
+/**
+ * Builds a synthetic scoreTimeline-shaped object containing only the
+ * measures covered by the given segments, stitched back-to-back with
+ * no gap — segment 2 starts exactly where segment 1 ends, however
+ * far apart they actually are in the real score. The result plugs
+ * directly into getScoreStateAtBeat and buildPlaybackCursorTimeline
+ * unmodified, the same way a normal repeat-expanded `measures` list
+ * does, so Targeted Practice reuses the entire existing beat/cursor
+ * mapping machinery instead of duplicating it.
+ */
+export function buildTargetedTimeline(scoreTimeline, segments) {
+  const sourceMeasures =
+    scoreTimeline?.sourceMeasures || [];
+
+  let playbackBeat = 0;
+  const measures = [];
+
+  (segments || []).forEach((segment) => {
+    const slice = sourceMeasures.filter(
+      (measure) =>
+        Number(measure.number) >= segment.start &&
+        Number(measure.number) <= segment.end,
+    );
+
+    slice.forEach((sourceMeasure) => {
+      const duration =
+        sourceMeasure.endBeat - sourceMeasure.startBeat;
+
+      measures.push({
+        ...sourceMeasure,
+        sourceIndex: sourceMeasure.index,
+        sourceStartBeat: sourceMeasure.startBeat,
+        sourceEndBeat: sourceMeasure.endBeat,
+        startBeat: playbackBeat,
+        endBeat: playbackBeat + duration,
+        playbackIndex: measures.length,
+        repeatPass: 1,
+      });
+
+      playbackBeat += duration;
+    });
+  });
+
+  return {
+    ...scoreTimeline,
+    totalBeats: playbackBeat,
+    totalMeasures: measures.length,
+    playbackMeasureCount: measures.length,
+    measures,
+    isTargeted: true,
+  };
+}
+
 export function getScoreStateAtBeat(
   timeline,
   beatValue,

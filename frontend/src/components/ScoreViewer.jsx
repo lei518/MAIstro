@@ -1,6 +1,7 @@
 // SCORE CURSOR VERSION: REPEAT_AWARE_V2
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -8,6 +9,68 @@ import {
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 import { useMaistroStore } from '../store.js';
 import { buildScoreTimeline } from '../utils/scoreTimeline.js';
+
+// Two staff lines' worth of vertical gap is a safe threshold for
+// "this measure starts a new system row" — comfortably bigger than
+// any within-row jitter between neighboring measures' note bboxes,
+// but smaller than the gap between two actual systems.
+const ROW_GROUPING_THRESHOLD_PX = 20;
+const MEASURE_HIGHLIGHT_PADDING_PX = 6;
+
+/**
+ * Every SVG element belonging to a rendered measure's notes, found
+ * by walking OSMD's graphical model (GraphicalMusicSheet.MeasureList
+ * -> GraphicalMeasure.staffEntries -> graphicalVoiceEntries -> notes
+ * -> VexFlowGraphicalNote.getSVGGElement()). This is the same "get
+ * pixel geometry straight from the rendered SVG" approach
+ * getGraphicalNoteRect already uses for the practice cursor, just
+ * scoped to a whole measure instead of "notes under cursor."
+ */
+function getMeasureSvgElements(osmd, sourceMeasureIndex) {
+  const graphicalMeasures =
+    osmd?.GraphicSheet?.MeasureList?.[sourceMeasureIndex] || [];
+
+  const elements = [];
+
+  graphicalMeasures.forEach((graphicalMeasure) => {
+    graphicalMeasure?.staffEntries?.forEach((staffEntry) => {
+      staffEntry?.graphicalVoiceEntries?.forEach(
+        (voiceEntry) => {
+          voiceEntry?.notes?.forEach((note) => {
+            const element = note?.getSVGGElement?.();
+
+            if (element?.isConnected) {
+              elements.push(element);
+            }
+          });
+        },
+      );
+    });
+  });
+
+  return elements;
+}
+
+function boundingRectFromElements(elements) {
+  const rectangles = elements
+    .map((element) => element.getBoundingClientRect())
+    .filter(
+      (rectangle) =>
+        Number.isFinite(rectangle.left) &&
+        Number.isFinite(rectangle.top) &&
+        rectangle.width >= 0 &&
+        rectangle.height >= 0,
+    );
+
+  if (rectangles.length === 0) return null;
+
+  return {
+    left: Math.min(...rectangles.map((r) => r.left)),
+    right: Math.max(...rectangles.map((r) => r.right)),
+    top: Math.min(...rectangles.map((r) => r.top)),
+    bottom: Math.max(...rectangles.map((r) => r.bottom)),
+  };
+}
 
 const CURSOR_OPTIONS = {
   /*
@@ -124,6 +187,126 @@ function getGraphicalNoteRect(osmd) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Builds the highlight boxes for the Targeted Practice preview:
+ * dim everything except the given measure numbers, with a focus
+ * ring around each. Coordinates are relative to scrollBox's own
+ * scrollable content (same trick syncNeonIndicator uses for the
+ * cursor dash), so the overlay stays correctly positioned as the
+ * musician scrolls.
+ *
+ * Vertical extent for each highlighted measure comes from its whole
+ * system row (every measure whose note geometry falls within
+ * ROW_GROUPING_THRESHOLD_PX of the same top), not just that
+ * measure's own notes — a rest-only measure has little or no note
+ * geometry of its own, so borrowing its row neighbors' height keeps
+ * the highlight box full-staff-height instead of a sliver.
+ */
+function computeMeasureHighlights(
+  osmd,
+  scoreTimeline,
+  scrollBox,
+  wantedMeasureNumbers,
+) {
+  if (
+    !osmd?.GraphicSheet ||
+    !scrollBox ||
+    !wantedMeasureNumbers ||
+    wantedMeasureNumbers.length === 0
+  ) {
+    return null;
+  }
+
+  const sourceMeasures =
+    scoreTimeline?.sourceMeasures || [];
+
+  if (sourceMeasures.length === 0) return null;
+
+  const rectsByIndex = sourceMeasures.map((measure) =>
+    boundingRectFromElements(
+      getMeasureSvgElements(osmd, measure.index),
+    ),
+  );
+
+  const rows = [];
+
+  rectsByIndex.forEach((rect, index) => {
+    if (!rect) return;
+
+    let row = rows.find(
+      (candidate) =>
+        Math.abs(candidate.top - rect.top) <
+        ROW_GROUPING_THRESHOLD_PX,
+    );
+
+    if (!row) {
+      row = {
+        top: rect.top,
+        bottom: rect.bottom,
+        indices: [],
+      };
+
+      rows.push(row);
+    }
+
+    row.top = Math.min(row.top, rect.top);
+    row.bottom = Math.max(row.bottom, rect.bottom);
+    row.indices.push(index);
+  });
+
+  const wanted = new Set(
+    wantedMeasureNumbers.map(Number),
+  );
+
+  const scrollRect = scrollBox.getBoundingClientRect();
+
+  const holes = [];
+
+  sourceMeasures.forEach((measure, index) => {
+    if (!wanted.has(Number(measure.number))) return;
+
+    const rect = rectsByIndex[index];
+
+    if (!rect) return;
+
+    const row = rows.find((candidate) =>
+      candidate.indices.includes(index),
+    );
+
+    const top = row ? row.top : rect.top;
+    const bottom = row ? row.bottom : rect.bottom;
+
+    holes.push({
+      left:
+        rect.left -
+        scrollRect.left +
+        scrollBox.scrollLeft -
+        MEASURE_HIGHLIGHT_PADDING_PX,
+      top:
+        top -
+        scrollRect.top +
+        scrollBox.scrollTop -
+        MEASURE_HIGHLIGHT_PADDING_PX,
+      width:
+        rect.right -
+        rect.left +
+        MEASURE_HIGHLIGHT_PADDING_PX * 2,
+      height:
+        bottom -
+        top +
+        MEASURE_HIGHLIGHT_PADDING_PX * 2,
+    });
+  });
+
+  if (holes.length === 0) return null;
+
+  return {
+    width: scrollBox.scrollWidth,
+    height: scrollBox.scrollHeight,
+    holes,
+  };
 }
 
 function getIteratorProperty(iterator, names) {
@@ -349,6 +532,7 @@ export default function ScoreViewer() {
   const {
     sheet,
     practiceBusy,
+    previewMeasures,
   } = useMaistroStore();
 
   const scoreTimeline = useMemo(
@@ -366,6 +550,14 @@ export default function ScoreViewer() {
     disclaimerAccepted,
     setDisclaimerAccepted,
   ] = useState(false);
+
+  // Targeted Practice preview highlight (dim + focus ring around
+  // the measure(s) currently selected in PracticeResultModal).
+  const [measureHighlight, setMeasureHighlight] =
+    useState(null);
+
+  const measureHighlightTimerRef = useRef(null);
+  const highlightMaskId = useId();
 
   const needsDisclaimer =
     sheet?.omr_disclaimer_required ||
@@ -386,7 +578,15 @@ export default function ScoreViewer() {
       },
     ];
     practiceClockRef.current = null;
+    setMeasureHighlight(null);
   }, [sheet?.sheet_id]);
+
+  // Recompute the highlight whenever the previewed selection
+  // changes (picker interactions in PracticeResultModal).
+  useEffect(() => {
+    refreshMeasureHighlights();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewMeasures, scoreTimeline]);
 
   function cancelCursorAnimation() {
     if (cursorAnimationFrameRef.current !== null) {
@@ -536,6 +736,29 @@ export default function ScoreViewer() {
       }, delay);
   }
 
+  function refreshMeasureHighlights(delay = 0) {
+    if (measureHighlightTimerRef.current) {
+      window.clearTimeout(
+        measureHighlightTimerRef.current,
+      );
+    }
+
+    measureHighlightTimerRef.current =
+      window.setTimeout(() => {
+        const osmd = osmdRef.current;
+        const scrollBox = scrollRef.current;
+
+        setMeasureHighlight(
+          computeMeasureHighlights(
+            osmd,
+            scoreTimeline,
+            scrollBox,
+            previewMeasures,
+          ),
+        );
+      }, delay);
+  }
+
   function resetCursor() {
     const osmd = osmdRef.current;
     const container = containerRef.current;
@@ -666,6 +889,25 @@ export default function ScoreViewer() {
       tempo:
         Number(event?.detail?.tempo) || 120,
     };
+
+    // A Targeted Practice session carries its own stitched timeline
+    // (segments jumped together with no gap — see Controls.jsx
+    // buildTargetedTimeline). Rebuilding the playback cursor
+    // timeline against it means the cursor jumps straight from one
+    // selected measure to the next, skipping everything in between,
+    // exactly like the metronome/audio already do. A normal session
+    // or reference playback omits it, so this just rebuilds against
+    // the same full-piece scoreTimeline it was already using.
+    const activeTimeline =
+      event?.detail?.timeline || scoreTimeline;
+
+    if (osmdRef.current) {
+      playbackCursorTimelineRef.current =
+        buildPlaybackCursorTimeline(
+          cursorBeatTimelineRef.current,
+          activeTimeline,
+        );
+    }
 
     resetCursor();
 
@@ -837,6 +1079,7 @@ export default function ScoreViewer() {
         setRenderState('ready');
 
         refreshCursorVisual(80);
+        refreshMeasureHighlights(80);
 
         if (
           practiceBusyRef.current &&
@@ -876,6 +1119,14 @@ export default function ScoreViewer() {
         );
 
         cursorRefreshTimerRef.current = null;
+      }
+
+      if (measureHighlightTimerRef.current) {
+        window.clearTimeout(
+          measureHighlightTimerRef.current,
+        );
+
+        measureHighlightTimerRef.current = null;
       }
 
       if (osmdRef.current === osmd) {
@@ -964,8 +1215,11 @@ export default function ScoreViewer() {
         // A fresh render regenerates the note DOM elements, which
         // shifts where the practice cursor indicator needs to
         // point — re-sync it so it doesn't end up pointing at a
-        // stale position.
+        // stale position. The same reflow shifts measure geometry
+        // too, so the Targeted Practice highlight needs the same
+        // re-sync.
         refreshCursorVisual(50);
+        refreshMeasureHighlights(50);
       }, 200);
     });
 
@@ -1191,6 +1445,64 @@ export default function ScoreViewer() {
           ref={containerRef}
           className="mx-auto min-h-[650px] w-full max-w-[1250px] p-6"
         />
+
+        {measureHighlight && (
+          <svg
+            className="pointer-events-none absolute left-0 top-0 z-[60]"
+            width={measureHighlight.width}
+            height={measureHighlight.height}
+            aria-hidden="true"
+          >
+            <defs>
+              <mask id={highlightMaskId}>
+                <rect
+                  x="0"
+                  y="0"
+                  width={measureHighlight.width}
+                  height={measureHighlight.height}
+                  fill="white"
+                />
+
+                {measureHighlight.holes.map(
+                  (hole, index) => (
+                    <rect
+                      key={index}
+                      x={hole.left}
+                      y={hole.top}
+                      width={hole.width}
+                      height={hole.height}
+                      rx="6"
+                      fill="black"
+                    />
+                  ),
+                )}
+              </mask>
+            </defs>
+
+            <rect
+              x="0"
+              y="0"
+              width={measureHighlight.width}
+              height={measureHighlight.height}
+              fill="rgba(2, 6, 23, 0.68)"
+              mask={`url(#${highlightMaskId})`}
+            />
+
+            {measureHighlight.holes.map((hole, index) => (
+              <rect
+                key={index}
+                x={hole.left}
+                y={hole.top}
+                width={hole.width}
+                height={hole.height}
+                rx="6"
+                fill="none"
+                stroke="#818cf8"
+                strokeWidth="2.5"
+              />
+            ))}
+          </svg>
+        )}
 
         <div
           ref={indicatorRef}

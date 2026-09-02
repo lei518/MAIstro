@@ -12,6 +12,20 @@ export const useMaistroStore = create((set, get) => ({
   sheetNotice: null,
   session: null,
   stats: null,
+  // True while the automatic Practice Result modal (accuracy +
+  // most-incorrect-measures + Targeted Practice picker) is shown,
+  // set whenever a completed session's stats come back from
+  // POST /session/{id}/end + GET /stats/{id}.
+  resultModalOpen: false,
+
+  // Measure numbers (from the MusicXML, matching scoreTimeline's
+  // sourceMeasures[].number) the musician is currently previewing
+  // in the Targeted Practice picker — e.g. the recommended set, a
+  // manual pick as it's toggled, or a range as it's typed. Null
+  // means no live preview, so ScoreViewer shows the whole score
+  // undimmed.
+  previewMeasures: null,
+
   wsStatus: 'disconnected',
 
   // Selected instrument — canonical id string ('flute',
@@ -58,6 +72,8 @@ export const useMaistroStore = create((set, get) => ({
       latestPitch: null,
       currentNoteIndex: null,
       stats: null,
+      resultModalOpen: false,
+      previewMeasures: null,
     }),
 
   setTempo: (tempo) => set({ tempo }),
@@ -72,9 +88,24 @@ export const useMaistroStore = create((set, get) => ({
     set({
       session,
       stats: null,
+      resultModalOpen: false,
+      previewMeasures: null,
     }),
 
-  setStats: (stats) => set({ stats }),
+  setStats: (stats) =>
+    set({
+      stats,
+      resultModalOpen: Boolean(stats),
+    }),
+
+  closeResultModal: () =>
+    set({
+      resultModalOpen: false,
+      previewMeasures: null,
+    }),
+
+  setPreviewMeasures: (previewMeasures) =>
+    set({ previewMeasures }),
 
   setWsStatus: (wsStatus) => set({ wsStatus }),
 
@@ -113,6 +144,8 @@ export const useMaistroStore = create((set, get) => ({
       mistakes: [],
       currentNoteIndex: null,
       stats: null,
+      resultModalOpen: false,
+      previewMeasures: null,
       practicePaused: false,
     }),
 }));

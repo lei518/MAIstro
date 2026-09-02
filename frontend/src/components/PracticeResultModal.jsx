@@ -1,0 +1,423 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useMaistroStore } from '../store.js';
+import { pct } from '../utils/pitchDisplay.js';
+
+const RECOMMENDED_LIMIT = 5;
+
+function rangeToMeasures(start, end) {
+  if (
+    !Number.isFinite(start) ||
+    !Number.isFinite(end) ||
+    start < 1 ||
+    end < start
+  ) {
+    return null;
+  }
+
+  return Array.from(
+    { length: end - start + 1 },
+    (_, index) => start + index,
+  );
+}
+
+/**
+ * Automatic post-session summary. Shown the moment a practice
+ * session ends (see store.js setStats / Controls.jsx onEnd) — the
+ * musician never has to ask for it.
+ *
+ * Also hosts the Targeted Practice picker: recommended measures,
+ * a manual measure pick, a continuous range, or declining to
+ * continue. See Controls.jsx's onStartTargetedPractice for what
+ * each option actually kicks off. Whatever's currently highlighted
+ * here is mirrored live onto the score canvas via the store's
+ * previewMeasures (see ScoreViewer.jsx).
+ */
+export default function PracticeResultModal({
+  open,
+  stats,
+  totalMeasures,
+  onClose,
+  onStartTargetedPractice,
+}) {
+  const setPreviewMeasures = useMaistroStore(
+    (state) => state.setPreviewMeasures,
+  );
+
+  const [activePicker, setActivePicker] = useState(null);
+  const [selectedMeasures, setSelectedMeasures] = useState([]);
+  const [rangeStart, setRangeStart] = useState('');
+  const [rangeEnd, setRangeEnd] = useState('');
+
+  const difficultMeasures = useMemo(
+    () => stats?.difficult_measures || [],
+    [stats],
+  );
+
+  const recommendedMeasures = useMemo(
+    () =>
+      difficultMeasures
+        .map((item) => item.measure)
+        .filter(
+          (measure) =>
+            typeof measure === 'number',
+        )
+        .slice(0, RECOMMENDED_LIMIT),
+    [difficultMeasures],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+
+    setActivePicker(null);
+    setSelectedMeasures(recommendedMeasures);
+    setRangeStart('');
+    setRangeEnd('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, stats]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') onClose();
+    }
+
+    document.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open, onClose]);
+
+  // Mirror whatever the musician is currently looking at onto the
+  // score canvas, so the sheet highlights/dims live as they browse
+  // the picker (before they've committed to anything).
+  useEffect(() => {
+    if (!open) {
+      setPreviewMeasures(null);
+      return;
+    }
+
+    if (activePicker === 'manual') {
+      setPreviewMeasures(
+        selectedMeasures.length > 0 ? selectedMeasures : null,
+      );
+      return;
+    }
+
+    if (activePicker === 'range') {
+      setPreviewMeasures(
+        rangeToMeasures(
+          Number(rangeStart),
+          Number(rangeEnd),
+        ),
+      );
+      return;
+    }
+
+    setPreviewMeasures(
+      recommendedMeasures.length > 0
+        ? recommendedMeasures
+        : null,
+    );
+  }, [
+    open,
+    activePicker,
+    selectedMeasures,
+    rangeStart,
+    rangeEnd,
+    recommendedMeasures,
+    setPreviewMeasures,
+  ]);
+
+  useEffect(
+    () => () => setPreviewMeasures(null),
+    [setPreviewMeasures],
+  );
+
+  if (!open || !stats) return null;
+
+  function toggleMeasure(measure) {
+    setSelectedMeasures((current) =>
+      current.includes(measure)
+        ? current.filter((m) => m !== measure)
+        : [...current, measure].sort((a, b) => a - b),
+    );
+  }
+
+  function confirmManualMeasures() {
+    if (selectedMeasures.length === 0) return;
+
+    onStartTargetedPractice({
+      mode: 'measures',
+      measures: selectedMeasures,
+    });
+  }
+
+  function confirmRange() {
+    const start = Number(rangeStart);
+    const end = Number(rangeEnd);
+
+    if (!rangeToMeasures(start, end)) return;
+
+    onStartTargetedPractice({
+      mode: 'range',
+      start_measure: start,
+      end_measure: end,
+    });
+  }
+
+  const measureNumbers = Array.from(
+    { length: Math.max(0, totalMeasures || 0) },
+    (_, index) => index + 1,
+  );
+
+  const rangeValid = Boolean(
+    rangeToMeasures(Number(rangeStart), Number(rangeEnd)),
+  );
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+      <div
+        className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+
+      <div
+        className="relative flex max-h-[85vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Practice Result"
+      >
+        <div className="flex-1 overflow-y-auto p-5">
+          <h3 className="mb-3 text-base font-semibold text-white">
+            Practice Result
+          </h3>
+
+          <div className="mb-4 rounded-xl border border-emerald-400/20 bg-emerald-500/5 p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-sm text-slate-300">
+                Overall Accuracy
+              </span>
+              <span className="text-2xl font-bold text-emerald-300">
+                {pct(stats.pitch_accuracy)}
+              </span>
+            </div>
+
+            <p className="mt-1 text-xs text-slate-400">
+              {stats.mistakes_count ?? 0} mistakes
+              {stats.timing_drift_ms != null
+                ? ` · ${Math.round(stats.timing_drift_ms)}ms drift`
+                : ''}
+            </p>
+          </div>
+
+          <div className="mb-5">
+            <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">
+              Most Incorrect Measures
+            </h4>
+
+            {difficultMeasures.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                No particularly difficult measures — nice work.
+              </p>
+            ) : (
+              <ul className="flex flex-wrap gap-1.5">
+                {difficultMeasures
+                  .slice(0, RECOMMENDED_LIMIT)
+                  .map((item) => (
+                    <li
+                      key={String(item.measure)}
+                      className="rounded-full border border-rose-400/20 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-200"
+                    >
+                      Measure {item.measure} · {item.mistakes}
+                    </li>
+                  ))}
+              </ul>
+            )}
+          </div>
+
+          <div className="border-t border-slate-800 pt-4">
+            <h4 className="mb-2.5 text-xs font-semibold uppercase tracking-wide text-slate-400">
+              Practice Specific Measures or Range
+            </h4>
+
+            {activePicker === null && (
+              <div className="flex flex-col gap-1.5">
+                {recommendedMeasures.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onStartTargetedPractice({
+                        mode: 'measures',
+                        measures: recommendedMeasures,
+                      })
+                    }
+                    onMouseEnter={() =>
+                      setPreviewMeasures(recommendedMeasures)
+                    }
+                    className="rounded-lg bg-indigo-500 px-3.5 py-2.5 text-left text-sm font-semibold text-white transition hover:bg-indigo-400 active:bg-indigo-600"
+                  >
+                    Practice recommended measures
+                    <span className="mt-0.5 block text-xs font-normal text-indigo-100/80">
+                      {recommendedMeasures
+                        .map((m) => `Measure ${m}`)
+                        .join(', ')}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setActivePicker('manual')}
+                  className="rounded-lg bg-slate-800 px-3.5 py-2.5 text-left text-sm font-medium text-slate-200 transition hover:bg-slate-700 active:bg-slate-600"
+                >
+                  Manually select specific measures
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActivePicker('range')}
+                  className="rounded-lg bg-slate-800 px-3.5 py-2.5 text-left text-sm font-medium text-slate-200 transition hover:bg-slate-700 active:bg-slate-600"
+                >
+                  Select a continuous range
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="mt-1 rounded-lg px-3.5 py-2 text-left text-sm font-medium text-slate-500 transition hover:text-slate-300"
+                >
+                  Don't continue practicing
+                </button>
+              </div>
+            )}
+
+            {activePicker === 'manual' && (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center justify-between text-xs text-slate-400">
+                  <span>
+                    {selectedMeasures.length} measure
+                    {selectedMeasures.length === 1 ? '' : 's'}{' '}
+                    selected
+                  </span>
+
+                  {selectedMeasures.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMeasures([])}
+                      className="font-medium text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid max-h-44 grid-cols-8 gap-1 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/40 p-1.5">
+                  {measureNumbers.map((measure) => {
+                    const selected =
+                      selectedMeasures.includes(measure);
+
+                    return (
+                      <button
+                        key={measure}
+                        type="button"
+                        onClick={() => toggleMeasure(measure)}
+                        aria-pressed={selected}
+                        className={`rounded-md py-1 text-xs font-medium transition ${
+                          selected
+                            ? 'bg-indigo-500 text-white ring-1 ring-inset ring-indigo-300'
+                            : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 active:bg-slate-600'
+                        }`}
+                      >
+                        {measure}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {activePicker === 'range' && (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-end gap-2">
+                  <label className="flex-1 text-xs text-slate-400">
+                    Start measure
+                    <input
+                      type="number"
+                      min="1"
+                      max={totalMeasures || undefined}
+                      value={rangeStart}
+                      onChange={(event) =>
+                        setRangeStart(event.target.value)
+                      }
+                      placeholder="e.g. 5"
+                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                    />
+                  </label>
+
+                  <span className="pb-2.5 text-slate-500">
+                    –
+                  </span>
+
+                  <label className="flex-1 text-xs text-slate-400">
+                    End measure
+                    <input
+                      type="number"
+                      min="1"
+                      max={totalMeasures || undefined}
+                      value={rangeEnd}
+                      onChange={(event) =>
+                        setRangeEnd(event.target.value)
+                      }
+                      placeholder="e.g. 10"
+                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                    />
+                  </label>
+                </div>
+
+                {!rangeValid &&
+                  (rangeStart !== '' || rangeEnd !== '') && (
+                    <p className="text-xs text-amber-300/80">
+                      Enter a valid range — end must be the same
+                      as or after the start measure.
+                    </p>
+                  )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {activePicker !== null && (
+          <div className="flex shrink-0 justify-end gap-2 border-t border-slate-800 bg-slate-900 p-4">
+            <button
+              type="button"
+              onClick={() => setActivePicker(null)}
+              className="rounded-lg bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-300 transition hover:bg-slate-700"
+            >
+              Back
+            </button>
+
+            <button
+              type="button"
+              disabled={
+                activePicker === 'manual'
+                  ? selectedMeasures.length === 0
+                  : !rangeValid
+              }
+              onClick={
+                activePicker === 'manual'
+                  ? confirmManualMeasures
+                  : confirmRange
+              }
+              className="rounded-lg bg-indigo-500 px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Start Practice
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
