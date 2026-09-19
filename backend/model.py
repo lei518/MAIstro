@@ -655,6 +655,19 @@ def expected_note_at_elapsed(notes: list[dict[str, Any]], elapsed_seconds: float
     if not notes:
         return None
     elapsed_quarters = elapsed_seconds / (60.0 / max(tempo, 1))
+    piece_end_quarters = max(
+        (float(n.get("start_quarter", 0.0)) + float(n.get("duration_quarter", 0.0)) for n in notes),
+        default=0.0,
+    )
+    # Once elapsed time has actually run past the piece's last note,
+    # there's nothing left to compare pitch against — every frame
+    # captured after the musician stops playing (but before they
+    # click "End Practice") would otherwise get silently recorded as
+    # a mistake against a note that isn't sounding anymore, inflating
+    # the mistake count and painting that note wrong on the score for
+    # no real reason.
+    if elapsed_quarters >= piece_end_quarters:
+        return None
     candidate = None
     for n in notes:
         start = float(n.get("start_quarter", 0.0))
@@ -663,12 +676,46 @@ def expected_note_at_elapsed(notes: list[dict[str, Any]], elapsed_seconds: float
             candidate = n
             break
     if candidate is None and elapsed_quarters >= 0:
-        # If user is slightly past final note, hold the last non-rest target.
+        # A genuine gap before the final note (not modeled as an
+        # explicit rest) — hold the last non-rest note seen so far,
+        # same as before. The piece-end case above is handled
+        # separately and no longer falls into this branch.
         non_rests = [n for n in notes if not n.get("is_rest")]
         return non_rests[-1] if non_rests else None
     if candidate and candidate.get("is_rest"):
         return None
     return candidate
+
+
+def note_at_index(
+    notes: list[dict[str, Any]],
+    index: Optional[int],
+) -> Optional[dict[str, Any]]:
+    """
+    Looks up a specific note by its position in the flat notes list —
+    used when the caller (the frontend's own repeat-aware and
+    Targeted-Practice-aware playback cursor) already knows exactly
+    which note is active, instead of this module deriving a guess
+    from elapsed time via expected_note_at_elapsed. Each note's
+    "index" field is assigned sequentially during analysis (see
+    MusicXMLAnalyzer.analyze), so it always equals the note's
+    position in this list — a note-index straight from the frontend's
+    cursor can be used as a plain list index here.
+
+    Returns None for a missing index, an out-of-range index, or a
+    rest — matching expected_note_at_elapsed's own "nothing to
+    compare against" contract.
+    """
+
+    if index is None or index < 0 or index >= len(notes):
+        return None
+
+    note = notes[index]
+
+    if note.get("is_rest"):
+        return None
+
+    return note
 
 def measure_time_bounds(
     notes: list[dict[str, Any]],

@@ -15,6 +15,9 @@ import {
 } from '../api/client.js';
 import { useMaistroStore } from '../store.js';
 import { getInstrument } from '../constants/instruments.js';
+import { getPlaybackPosition } from '../utils/playbackPosition.js';
+import { registerAudioClock } from '../utils/audioClock.js';
+import { waitForElementMapReady } from '../utils/elementMapReadiness.js';
 import Popover from './Popover.jsx';
 import InstrumentPicker from './InstrumentPicker.jsx';
 import PracticeResultModal from './PracticeResultModal.jsx';
@@ -33,6 +36,15 @@ let activeSocket = null;
 let clickContext = null;
 let practiceClockGeneration = 0;
 
+// Opt-in verification aid for the frontend/backend note-alignment
+// fix — logs the note_index/elapsedBeats attached to each outgoing
+// mic frame. Off by default; set VITE_DEBUG_PITCH_ALIGNMENT=1 (and
+// the matching MAISTRO_DEBUG_PITCH_ALIGNMENT=1 on the backend) to
+// compare frontend and backend logs side by side during manual
+// testing.
+const DEBUG_PITCH_ALIGNMENT =
+  import.meta.env.VITE_DEBUG_PITCH_ALIGNMENT === '1';
+
 const practiceTimerIds = new Set();
 const scheduledClickNodes = new Set();
 
@@ -48,6 +60,209 @@ let metronomeLoopPausedEvents = null; // [{ eventName, detail, remainingMs, gene
 // so the backend doesn't keep receiving (and scoring) audio frames
 // while the musician isn't actually meant to be playing.
 let micStreamPaused = false;
+
+// ------------------------------------------------------------------
+// Per-note wrong-verdict detection — real-time marking
+//
+// A written note only ever gets *marked* when it's played wrong —
+// see index.css / ScoreViewer.jsx applyNoteVerdicts, no color is
+// applied for a correct note — so this only needs to decide "wrong,
+// now" as fast as possible; it never needs to decide "correct."
+// Waiting for a majority across a whole note's frames made the mark
+// structurally late by up to one note duration (500ms on a quarter
+// note at 120 BPM). Instead this tracks a running count of
+// CONSECUTIVE wrong frames per note_index and marks the note the
+// moment that streak crosses NOTE_VERDICT_CONSECUTIVE_WRONG frames.
+// A single qualifying correct frame resets the streak (it does not
+// clear an already-sticky wrong mark — see the sticky check below).
+//
+// Painting is dispatched here as a plain window CustomEvent
+// ('maistro:note-verdict', matching the existing maistro:* event
+// pattern already used for practice-start/beat/etc.) rather than
+// through the Zustand store's reactive subscription, so a decided
+// verdict reaches ScoreViewer's cached SVG element map directly and
+// imperatively — no React re-render is on the critical path. The
+// verdict is still written to the store (setNoteVerdict) purely for
+// persistence: surviving OSMD re-renders/resizes and remaining
+// visible after the session ends.
+// ------------------------------------------------------------------
+
+// Raised from 0.5 alongside dropping NOTE_VERDICT_CONSECUTIVE_WRONG
+// from 2 to 1 (see below): with only one frame's worth of evidence
+// instead of two, there's no redundancy left to filter out a noisy
+// single reading, so the frame itself has to be a stronger signal to
+// qualify. 0.7 keeps most genuinely-wrong real playing (see the
+// diagnostic session mentioned below) while cutting the weaker,
+// more YIN-ambiguous end of the confidence range that used to be
+// caught by requiring a second consecutive frame to agree.
+const NOTE_VERDICT_CONFIDENCE_MIN = 0.7;
+
+// One wrong frame — down from 2 — is the single biggest latency win
+// available on the confirmation rule: at the ~5-10ms frame cadence
+// the AudioWorkletNode capture path now uses (see
+// pitchCaptureWorklet.js), even 2 consecutive frames would cost
+// far less than it used to at ScriptProcessorNode's ~43ms frames,
+// but 1 removes that wait entirely — the mark can land the instant a
+// single confident wrong reading arrives. The lost redundancy (a
+// single stray reading, e.g. a fast attack transient or a slide
+// between two notes, could now trigger a mark on its own) is the
+// trade this makes; NOTE_VERDICT_CONFIDENCE_MIN above is raised to
+// compensate. Named and kept as a constant specifically so it can be
+// tuned back up if false positives turn out to matter in practice —
+// that has to be judged from a real playing session, not guessed.
+const NOTE_VERDICT_CONSECUTIVE_WRONG = 1;
+
+let noteFrameStreaks = {}; // { [noteIndex]: consecutive wrong frame count }
+
+// Hypothesis-4 diagnostic (frame-count starvation on short notes):
+// tallies every incoming frame per note_index — not just the ones
+// that reach a verdict — so a short/fast note that never
+// accumulates NOTE_VERDICT_CONSECUTIVE_WRONG qualifying frames is
+// still visible in the log even though it never gets marked. Logged
+// as one summary line per note (when the cursor moves off it), not
+// per frame, so it stays cheap; gated behind DEBUG_PITCH_ALIGNMENT
+// since it's still a log line per note at whatever tempo the piece
+// runs at.
+let noteFrameCounters = {}; // { [noteIndex]: { total, qualifying, rejectedConfidence, maxStreak } }
+let lastTalliedNoteIndex = null;
+
+function logNoteFrameSummary(noteIndex) {
+  if (!DEBUG_PITCH_ALIGNMENT) return;
+
+  const stats = noteFrameCounters[noteIndex];
+
+  if (!stats) return;
+
+  console.debug(
+    `[align] note_index=${noteIndex} frames total=${stats.total} ` +
+    `qualifying=${stats.qualifying} rejected_by_confidence=${stats.rejectedConfidence} ` +
+    `max_wrong_streak=${stats.maxStreak}`,
+  );
+}
+
+// Part B ("the first bar is worse than the rest") needs latency
+// samples split by whether they landed in the piece's opening
+// measure — using the sheet's own lowest measure number rather than
+// a hardcoded 1, since a pickup/anacrusis measure can be numbered 0.
+function isNoteInFirstBar(noteIndex) {
+  const notes = useMaistroStore.getState().sheet?.notes;
+
+  if (!Array.isArray(notes) || !notes[noteIndex]) return false;
+
+  const measure = notes[noteIndex].measure;
+
+  if (measure == null) return false;
+
+  let firstMeasure = Infinity;
+
+  for (const note of notes) {
+    if (note.measure != null && note.measure < firstMeasure) {
+      firstMeasure = note.measure;
+    }
+  }
+
+  return measure === firstMeasure;
+}
+
+function recordNoteVerdictFrame(msg) {
+  const noteIndex = msg.note_index;
+
+  if (DEBUG_PITCH_ALIGNMENT) {
+    // The four-way comparison the alignment diagnostic needs:
+    // frontend cursor position right now (getPlaybackPosition — note
+    // this is the CURRENT value, a few ms newer than what was
+    // actually attached to this specific frame when it was sent, but
+    // close enough at ~40 frames/sec to eyeball agreement) vs. what
+    // the backend echoed back as its resolved note_index for this
+    // frame. Whether the SVG lookup for it succeeded is logged
+    // separately, in ScoreViewer.jsx's flushPendingVerdictPaints,
+    // since only that component has the element map.
+    console.debug(
+      '[align] frontend_now=%s backend_resolved=%s streak=%d',
+      getPlaybackPosition().noteIndex,
+      noteIndex,
+      noteFrameStreaks[noteIndex] || 0,
+    );
+  }
+
+  if (noteIndex !== lastTalliedNoteIndex) {
+    if (lastTalliedNoteIndex !== null) {
+      logNoteFrameSummary(lastTalliedNoteIndex);
+    }
+
+    lastTalliedNoteIndex = noteIndex;
+  }
+
+  // note_index is null on a rest or past the end of the piece —
+  // nothing to score.
+  if (noteIndex == null) return;
+
+  const counters =
+    noteFrameCounters[noteIndex] || {
+      total: 0,
+      qualifying: 0,
+      rejectedConfidence: 0,
+      maxStreak: 0,
+    };
+
+  counters.total += 1;
+  noteFrameCounters[noteIndex] = counters;
+
+  // is_correct is only meaningful once the backend has an expected
+  // frequency to compare against.
+  if (typeof msg.is_correct !== 'boolean') return;
+
+  if (
+    typeof msg.confidence !== 'number' ||
+    msg.confidence < NOTE_VERDICT_CONFIDENCE_MIN
+  ) {
+    counters.rejectedConfidence += 1;
+    return;
+  }
+
+  counters.qualifying += 1;
+
+  if (msg.is_correct) {
+    noteFrameStreaks[noteIndex] = 0;
+    return;
+  }
+
+  const streak = (noteFrameStreaks[noteIndex] || 0) + 1;
+  noteFrameStreaks[noteIndex] = streak;
+  counters.maxStreak = Math.max(counters.maxStreak, streak);
+
+  if (streak < NOTE_VERDICT_CONSECUTIVE_WRONG) return;
+
+  const { noteVerdicts, setNoteVerdict } =
+    useMaistroStore.getState();
+
+  // Sticky wrong marking: once flagged, stays flagged for the rest
+  // of the session (e.g. through a repeat played correctly the
+  // second time). Since a note is never marked "correct," this
+  // check also means each note only ever triggers one store write
+  // and one paint per session.
+  if (noteVerdicts[noteIndex] === 'wrong') return;
+
+  setNoteVerdict(noteIndex, 'wrong');
+
+  window.dispatchEvent(
+    new CustomEvent('maistro:note-verdict', {
+      detail: {
+        noteIndex,
+        verdict: 'wrong',
+        // True end-to-end capture time, echoed straight back from
+        // the backend (see main.py's pitch_update "captured_at_ms")
+        // — the same value this component attached to the outgoing
+        // audio_frame in startBrowserMic. Anchoring the latency
+        // measurement here, not at WS-message-receive time, is what
+        // makes it "capture to paint" rather than just "backend
+        // round-trip to paint."
+        decidedAtMs: msg.captured_at_ms,
+        isFirstBar: isNoteInFirstBar(noteIndex),
+      },
+    }),
+  );
+}
 
 // ------------------------------------------------------------------
 // Reference playback engine
@@ -157,6 +372,11 @@ async function ensureClickContext() {
     clickContext = new AudioContext({
       latencyHint: 'interactive',
     });
+
+    // Shares this exact AudioContext with ScoreViewer's cursor clock
+    // — see audioClock.js for why the cursor must read time from
+    // here rather than performance.now().
+    registerAudioClock(clickContext);
   }
 
   if (clickContext.state === 'suspended') {
@@ -228,7 +448,90 @@ async function prepareMicPermission() {
     .forEach((track) => track.stop());
 }
 
-async function startBrowserMic(ws) {
+// Binary audio_frame wire format — see backend/main.py's
+// _decode_binary_audio_frame, which this must match byte for byte.
+// Fixed 16-byte little-endian header (sample_rate: uint32,
+// note_index: int32 with -1 meaning "none", captured_at_ms:
+// float64), followed by raw Int16 PCM samples. Replaces the old
+// JSON {"type":"audio_frame","audio":[...]} shape: a ~1200-2048
+// element float array cost ~40KB of JSON.stringify on the main
+// thread per frame, plus matching parse cost on the server, for
+// roughly 10x more bytes than this needs.
+const AUDIO_FRAME_HEADER_BYTES = 16;
+const AUDIO_FRAME_NOTE_INDEX_NULL = -1;
+
+function encodeAudioFrame(
+  sampleRate,
+  noteIndex,
+  capturedAtMs,
+  floatSamples,
+) {
+  const buffer = new ArrayBuffer(
+    AUDIO_FRAME_HEADER_BYTES + floatSamples.length * 2,
+  );
+
+  const header = new DataView(
+    buffer,
+    0,
+    AUDIO_FRAME_HEADER_BYTES,
+  );
+
+  header.setUint32(0, sampleRate, true);
+
+  header.setInt32(
+    4,
+    noteIndex == null
+      ? AUDIO_FRAME_NOTE_INDEX_NULL
+      : noteIndex,
+    true,
+  );
+
+  header.setFloat64(8, capturedAtMs, true);
+
+  const pcm = new Int16Array(
+    buffer,
+    AUDIO_FRAME_HEADER_BYTES,
+  );
+
+  for (let i = 0; i < floatSamples.length; i += 1) {
+    const clamped = Math.max(
+      -1,
+      Math.min(1, floatSamples[i]),
+    );
+
+    pcm[i] =
+      clamped < 0 ? clamped * 32768 : clamped * 32767;
+  }
+
+  return buffer;
+}
+
+// ------------------------------------------------------------------
+// B1: microphone pre-warming
+//
+// AudioContext creation, getUserMedia negotiation, and a live
+// stream's first samples all carry one-time startup cost (commonly
+// 100-300ms). Paying that cost at the moment "Start Practice" is
+// clicked pushed the whole opening bar's worth of frames late.
+// Instead, buildMicCaptureGraph runs as soon as the musician reaches
+// the "ready to practice" screen (see the useEffect in the Controls
+// component that calls prewarmMicCapture), well before Start is
+// clicked — the pre-warmed graph's frames are simply discarded (see
+// prewarmed.frameCount below) until a real session claims it via
+// wireMicMessageHandler. By the time a session actually begins, the
+// graph most likely already exists and has already emitted several
+// stable frames, so there's nothing left to build.
+// ------------------------------------------------------------------
+
+// ~80ms of worklet frames (~8ms each) — long enough to be past
+// getUserMedia's own startup transient without adding a
+// user-perceptible delay if the musician clicks Start immediately.
+const MIN_WARMUP_FRAMES = 10;
+
+let prewarmed = null; // { frameCount, stableAtMs } once acquisition succeeds
+let prewarmGeneration = 0;
+
+async function buildMicCaptureGraph() {
   micStream =
     await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -243,19 +546,58 @@ async function startBrowserMic(ws) {
     latencyHint: 'interactive',
   });
 
+  // Registered fresh on this AudioContext every time (a new
+  // AudioContext is created each time — module registration doesn't
+  // carry over from a previous one).
+  await micContext.audioWorklet.addModule(
+    new URL(
+      '../audio/pitchCaptureWorklet.js',
+      import.meta.url,
+    ),
+  );
+
   source =
     micContext.createMediaStreamSource(
       micStream,
     );
 
-  processor =
-    micContext.createScriptProcessor(
-      2048,
-      1,
-      1,
-    );
+  // Runs on the audio thread, not the main thread — see
+  // pitchCaptureWorklet.js. Each message carries one small
+  // (~8ms-worth-of-samples) frame instead of ScriptProcessorNode's
+  // 2048-sample (~43ms) buffer.
+  processor = new AudioWorkletNode(
+    micContext,
+    'pitch-capture-processor',
+  );
 
-  processor.onaudioprocess = (event) => {
+  // Deliberately no output connection. ScriptProcessorNode required
+  // a live path to context.destination to fire at all, which is why
+  // the old code connected it there — feeding the raw microphone
+  // signal into the speakers while a metronome was also playing.
+  // AudioWorkletNode keeps processing as long as its input is live
+  // and process() returns true, with no destination connection
+  // needed, so the microphone is captured but never played back into
+  // the room.
+  source.connect(processor);
+}
+
+// Discards frames during the pre-warm phase, just counting them so
+// startBrowserMic knows whether the stream has already produced
+// enough samples to be past its own startup transient.
+function wireWarmupMessageHandler() {
+  processor.port.onmessage = () => {
+    if (!prewarmed || prewarmed.stableAtMs !== null) return;
+
+    prewarmed.frameCount += 1;
+
+    if (prewarmed.frameCount >= MIN_WARMUP_FRAMES) {
+      prewarmed.stableAtMs = performance.now();
+    }
+  };
+}
+
+function wireMicMessageHandler(ws) {
+  processor.port.onmessage = (event) => {
     if (
       !ws ||
       ws.readyState !== WebSocket.OPEN ||
@@ -264,24 +606,113 @@ async function startBrowserMic(ws) {
       return;
     }
 
-    const input =
-      event.inputBuffer.getChannelData(0);
+    // performance.now() at the moment this message is handled on
+    // the main thread, not the worklet's own AudioContext-domain
+    // capturedAtAudioTime (see pitchCaptureWorklet.js) — cross-clock
+    // conversion isn't worth it here since postMessage from the
+    // audio thread to the main thread is sub-millisecond, far below
+    // this frame's own ~8ms accumulation window.
+    const capturedAtMs = performance.now();
+
+    // The frontend, not the server, is authoritative for "which note
+    // is this frame played against" — see playbackPosition.js.
+    // noteIndex is null before the cursor clock has started or after
+    // it's finished the piece; the backend treats that as "nothing to
+    // score" (a rest / past the end) instead of guessing from its own
+    // elapsed-time clock, which has no way to know about repeats or
+    // Targeted Practice segment jumps and also can't see the delay
+    // between when this buffer was captured and when it arrives.
+    const position = getPlaybackPosition();
 
     ws.send(
-      JSON.stringify({
-        type: 'audio_frame',
-        sample_rate: micContext.sampleRate,
-        audio: Array.from(input),
-      }),
+      encodeAudioFrame(
+        micContext.sampleRate,
+        position.noteIndex,
+        capturedAtMs,
+        event.data.samples,
+      ),
     );
-  };
 
-  source.connect(processor);
-  processor.connect(micContext.destination);
+    if (DEBUG_PITCH_ALIGNMENT) {
+      console.debug(
+        '[align] sent note_index=%s elapsedBeats=%s',
+        position.noteIndex,
+        position.elapsedBeats?.toFixed?.(2),
+      );
+    }
+  };
+}
+
+// Called from the "ready to practice" screen, well before Start is
+// clicked — see the Controls component's useEffect. Idempotent and
+// silent on failure: if this doesn't succeed (permission not yet
+// granted, no device, superseded by a sheet change mid-acquisition),
+// startBrowserMic below falls back to building everything fresh at
+// session start, exactly as it did before B1 existed, and surfaces
+// any real error there instead.
+async function prewarmMicCapture() {
+  if (micContext || micStream || processor) return;
+
+  const generation = ++prewarmGeneration;
+
+  try {
+    await buildMicCaptureGraph();
+
+    if (generation !== prewarmGeneration) {
+      // Superseded (e.g. the sheet changed) while awaiting
+      // permission/setup — tear down rather than leave an orphaned
+      // stream open.
+      stopBrowserMic();
+      return;
+    }
+
+    prewarmed = { frameCount: 0, stableAtMs: null };
+    wireWarmupMessageHandler();
+  } catch {
+    stopBrowserMic();
+    prewarmed = null;
+  }
+}
+
+function teardownPrewarmedMic() {
+  prewarmGeneration += 1;
+
+  if (prewarmed) {
+    stopBrowserMic();
+    prewarmed = null;
+  }
+}
+
+async function startBrowserMic(ws) {
+  if (micContext && processor && source && prewarmed) {
+    // Reuse the pre-warmed graph instead of paying setup cost again
+    // right at the moment practice begins. If it hasn't reported
+    // stable audio yet — only possible if Start was clicked within
+    // ~80ms of the ready screen appearing — wait briefly rather than
+    // immediately forwarding a stream that hasn't settled.
+    const deadline = performance.now() + 300;
+
+    while (
+      prewarmed.stableAtMs === null &&
+      performance.now() < deadline
+    ) {
+      await sleep(10);
+    }
+
+    wireMicMessageHandler(ws);
+
+    return;
+  }
+
+  // No pre-warmed graph (pre-warm failed, hasn't run yet, or was
+  // torn down) — build everything fresh, same as before B1 existed.
+  await buildMicCaptureGraph();
+  wireMicMessageHandler(ws);
 }
 
 function stopBrowserMic() {
   if (processor) {
+    processor.port.onmessage = null;
     processor.disconnect();
   }
 
@@ -303,6 +734,7 @@ function stopBrowserMic() {
   micStream = null;
   processor = null;
   source = null;
+  prewarmed = null;
 }
 
 function stopMetronomeLoop() {
@@ -549,6 +981,36 @@ export default function Controls() {
     };
   }, [sheet?.sheet_id]);
 
+  // B1: pre-warm the microphone pipeline as soon as the "ready to
+  // practice" screen is reachable — well before the musician clicks
+  // Start — so session start (onStartWithCountIn / startBrowserMic)
+  // only has to reuse an already-live capture graph instead of
+  // paying getUserMedia/AudioContext/AudioWorklet setup cost at that
+  // exact moment. Re-fires once practiceBusy goes back to false
+  // (session ended), since stopBrowserMic already tore down the
+  // previous graph and the next attempt needs its own. No cleanup
+  // function here deliberately: tearing down on every dependency
+  // change would race against startBrowserMic reusing the graph the
+  // instant a real session starts (practiceBusy flips to true) —
+  // teardown instead happens explicitly, in onChangeSheet and on
+  // unmount (see the effect above).
+  useEffect(() => {
+    if (
+      audioSource === 'browser' &&
+      tempoConfirmed &&
+      !practiceBusy &&
+      !countInBusy
+    ) {
+      prewarmMicCapture();
+    }
+  }, [
+    audioSource,
+    tempoConfirmed,
+    practiceBusy,
+    countInBusy,
+    sheet?.sheet_id,
+  ]);
+
   async function onUpload() {
     const file =
       inputRef.current?.files?.[0];
@@ -629,6 +1091,22 @@ export default function Controls() {
     }
   }
 
+  // Resolves once the practice WebSocket is open AND (for the
+  // browser audio source) the microphone is actually capturing —
+  // NOT once the socket object has merely been created. Both of
+  // those happen asynchronously and can each take anywhere from a
+  // few milliseconds to several hundred (WS handshake round-trip,
+  // then a fresh getUserMedia() call to spin up the real capture
+  // stream, even with permission already granted). The practice
+  // clock (see startMetronomeLoop / ScoreViewer's runCursorClock,
+  // which is what note_index gets published from) must not start
+  // until this resolves — starting it on a fixed, arbitrary lead-in
+  // instead let the clock get a head start on the mic, so the very
+  // first real audio frames landed on whatever note the clock had
+  // already ticked forward to by the time the mic caught up. That
+  // showed up as a fixed but variable-looking offset for exactly as
+  // long as this setup took — worst right at the start of a piece,
+  // since that's the only place a session-start skew can bite.
   async function openBackendPracticeSession(
     targetScope = null,
   ) {
@@ -662,13 +1140,59 @@ export default function Controls() {
 
     setWsStatus('connecting');
 
+    let settleReady;
+    let rejectReady;
+
+    const readyPromise = new Promise(
+      (resolve, reject) => {
+        settleReady = resolve;
+        rejectReady = reject;
+      },
+    );
+
+    const readyTimeoutId = window.setTimeout(() => {
+      rejectReady(
+        new Error(
+          'Timed out connecting to the practice session — check the microphone permission and try again.',
+        ),
+      );
+    }, 8000);
+
+    // B5: session start must not let the cursor/metronome begin
+    // before BOTH of these are true — the WebSocket transport
+    // opening (onopen) only means the connection exists, not that
+    // the backend has finished loading the session/sheet and is
+    // actually ready to receive frames (that's the explicit "ready"
+    // message practice_ws sends — see main.py), and separately, for
+    // the browser audio source, that the microphone is genuinely
+    // capturing. Either one lagging behind would mean the opening
+    // notes get analyzed late purely because analysis hadn't started
+    // yet, not because anything about the notes themselves was slow.
+    let micReady = audioSource !== 'browser';
+    let backendReady = false;
+
+    function maybeSettleReady() {
+      if (!micReady || !backendReady) return;
+
+      window.clearTimeout(readyTimeoutId);
+      settleReady();
+    }
+
     ws.onopen = async () => {
       setWsStatus('connected');
 
-      if (
-        audioSource === 'browser'
-      ) {
-        await startBrowserMic(ws);
+      try {
+        if (
+          audioSource === 'browser'
+        ) {
+          await startBrowserMic(ws);
+        }
+
+        micReady = true;
+        maybeSettleReady();
+      } catch (err) {
+        window.clearTimeout(readyTimeoutId);
+        rejectReady(err);
       }
     };
 
@@ -683,11 +1207,17 @@ export default function Controls() {
         return;
       }
 
+      if (msg.type === 'ready') {
+        backendReady = true;
+        maybeSettleReady();
+      }
+
       if (
         msg.type ===
         'pitch_update'
       ) {
         setLatestPitch(msg);
+        recordNoteVerdictFrame(msg);
       }
 
       if (
@@ -712,13 +1242,32 @@ export default function Controls() {
       );
 
       stopBrowserMic();
+
+      window.clearTimeout(readyTimeoutId);
+      rejectReady(
+        new Error(
+          'Practice session closed before it was ready.',
+        ),
+      );
     };
 
     ws.onerror = () => {
       setError(
         'WebSocket connection failed.',
       );
+
+      window.clearTimeout(readyTimeoutId);
+      rejectReady(
+        new Error('WebSocket connection failed.'),
+      );
     };
+
+    // A promise settled twice is a no-op past the first call (both
+    // settleReady/rejectReady above and this rejection path race
+    // harmlessly), so onclose/onerror firing after onopen already
+    // resolved this — e.g. a normal end-of-session close — has no
+    // effect here.
+    await readyPromise;
 
     return newSession;
   }
@@ -1045,6 +1594,7 @@ export default function Controls() {
       new CustomEvent('maistro:practice-start', {
         detail: {
           startPerformanceMs,
+          startAudioTime,
           totalBeats,
           tempo,
         },
@@ -1222,13 +1772,44 @@ export default function Controls() {
 
     setError('');
     resetPractice();
+    noteFrameStreaks = {};
+    noteFrameCounters = {};
+    lastTalliedNoteIndex = null;
     micStreamPaused = false;
 
     try {
+      // Part B2: confirm the note_index -> SVG element map is
+      // actually built before practice can start, rather than
+      // assuming OSMD finished rendering in time — see
+      // elementMapReadiness.js. In the normal case (the score has
+      // been visible on screen since well before the musician
+      // reached this button) this resolves immediately; the await
+      // only matters if rendering is somehow still catching up.
+      const mapReadyAtMs =
+        await waitForElementMapReady(3000);
+
+      const sessionStartAtMs = performance.now();
+
+      if (mapReadyAtMs === null) {
+        console.warn(
+          '[MAIstro] note_index -> SVG element map was not ready before practice started (timed out after 3s) — early wrong-note marks may be dropped or delayed.',
+        );
+      } else {
+        console.info(
+          `[MAIstro] Element map ready at ${mapReadyAtMs.toFixed(1)}ms, session starting at ${sessionStartAtMs.toFixed(1)}ms (map was ready ${(sessionStartAtMs - mapReadyAtMs).toFixed(1)}ms before session start).`,
+        );
+      }
+
       await ensureClickContext();
 
+      // Skipped when B1's mic pre-warming (see the useEffect that
+      // calls prewarmMicCapture) already has a live stream — asking
+      // for permission again here would just be a second, redundant
+      // getUserMedia() round-trip right before the count-in, exactly
+      // the kind of moment-of-start cost B1 exists to avoid.
       if (
-        audioSource === 'browser'
+        audioSource === 'browser' &&
+        !micStream
       ) {
         await prepareMicPermission();
       }
@@ -1277,13 +1858,20 @@ export default function Controls() {
         );
       }
 
+      // countInBusy deliberately stays true through this call, not
+      // just through the count-in beats themselves — it now actually
+      // waits for the WebSocket and (for the browser audio source)
+      // the microphone to be genuinely ready (see
+      // openBackendPracticeSession), which can take a visible
+      // fraction of a second. Clearing it earlier would flash the
+      // "ready to practice" screen back on for that gap.
       setCountInNumber(null);
-      setCountInBusy(false);
 
       await openBackendPracticeSession(
         targetScope,
       );
 
+      setCountInBusy(false);
       setPracticeBusy(true);
 
       const practiceClock =
@@ -1505,6 +2093,7 @@ export default function Controls() {
     }
 
     stopMetronomeLoop();
+    teardownPrewarmedMic();
 
     window.dispatchEvent(
       new CustomEvent(
@@ -1524,6 +2113,9 @@ export default function Controls() {
     }
 
     resetPractice();
+    noteFrameStreaks = {};
+    noteFrameCounters = {};
+    lastTalliedNoteIndex = null;
   }
 
   function onChangeTempo() {
@@ -1541,6 +2133,9 @@ export default function Controls() {
     setSession(null);
     setStats(null);
     resetPractice();
+    noteFrameStreaks = {};
+    noteFrameCounters = {};
+    lastTalliedNoteIndex = null;
 
     window.dispatchEvent(
       new CustomEvent(
@@ -1663,12 +2258,18 @@ export default function Controls() {
         </div>
 
         <p className="text-sm text-indigo-200">
-          Count-in · {timeSignature.label} · {tempo} BPM ·
-          starts after {timeSignature.beats} clicks
+          {countInNumber
+            ? (
+              <>
+                Count-in · {timeSignature.label} · {tempo} BPM ·
+                starts after {timeSignature.beats} clicks
+              </>
+            )
+            : 'Connecting to the microphone…'}
         </p>
 
         <p className="text-4xl font-bold tabular-nums text-white">
-          {countInNumber}
+          {countInNumber || '…'}
         </p>
       </div>
     );

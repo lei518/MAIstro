@@ -9,6 +9,15 @@ import {
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 import { useMaistroStore } from '../store.js';
 import { buildScoreTimeline } from '../utils/scoreTimeline.js';
+import {
+  clearPlaybackPosition,
+  setPlaybackPosition,
+} from '../utils/playbackPosition.js';
+import { getAudioClockTime } from '../utils/audioClock.js';
+import {
+  markElementMapNotReady,
+  markElementMapReady,
+} from '../utils/elementMapReadiness.js';
 
 // Two staff lines' worth of vertical gap is a safe threshold for
 // "this measure starts a new system row" — comfortably bigger than
@@ -16,6 +25,110 @@ import { buildScoreTimeline } from '../utils/scoreTimeline.js';
 // but smaller than the gap between two actual systems.
 const ROW_GROUPING_THRESHOLD_PX = 20;
 const MEASURE_HIGHLIGHT_PADDING_PX = 6;
+
+// Applied to a wrong note's <g> element — see index.css for the
+// fill/stroke rule (Tailwind rose palette, matching
+// FeedbackOverlay.jsx's mistake styling).
+const WRONG_NOTE_CLASS = 'maistro-note-wrong';
+
+// ------------------------------------------------------------------
+// Wrong-note paint latency instrumentation (verification only)
+//
+// decidedAtMs on the maistro:note-verdict event is the true
+// end-to-end capture timestamp: stamped in pitchCaptureWorklet.js
+// when the audio was actually captured, carried on the outgoing
+// binary audio_frame, echoed back unchanged by the backend as
+// pitch_update.captured_at_ms (see main.py), and read back out in
+// Controls.jsx's recordNoteVerdictFrame. The delta between that and
+// the moment this component actually flips the CSS class (see
+// flushPendingVerdictPaints) is the full capture-to-paint number the
+// real-time marking feature is judged on — not just backend
+// round-trip time. Samples are kept in two buckets (first bar vs.
+// the rest of the piece, per Controls.jsx's isNoteInFirstBar) since
+// the two are expected to behave differently — see Part B of the
+// latency work. Call window.maistroReportVerdictLatency() from the
+// console during/after a practice session for median/p95 of each.
+// ------------------------------------------------------------------
+
+const VERDICT_LATENCY_SAMPLE_CAP = 500;
+let verdictLatencySamplesMs = [];
+let firstBarVerdictLatencySamplesMs = [];
+
+function recordVerdictLatencySample(sampleMs, isFirstBar) {
+  if (!Number.isFinite(sampleMs)) return;
+
+  const bucket = isFirstBar
+    ? firstBarVerdictLatencySamplesMs
+    : verdictLatencySamplesMs;
+
+  bucket.push(sampleMs);
+
+  if (bucket.length > VERDICT_LATENCY_SAMPLE_CAP) {
+    bucket.shift();
+  }
+}
+
+function summarizeLatencyBucket(samples) {
+  if (samples.length === 0) return null;
+
+  const sorted = [...samples].sort((a, b) => a - b);
+
+  const median =
+    sorted[Math.floor(sorted.length / 2)];
+
+  // Nearest-rank method: the smallest sample at or beyond the 95th
+  // percentile position.
+  const p95Index = Math.min(
+    sorted.length - 1,
+    Math.ceil(sorted.length * 0.95) - 1,
+  );
+
+  const p95 = sorted[p95Index];
+
+  return { median, p95, count: sorted.length };
+}
+
+if (typeof window !== 'undefined') {
+  window.maistroReportVerdictLatency = () => {
+    const rest = summarizeLatencyBucket(
+      verdictLatencySamplesMs,
+    );
+
+    const firstBar = summarizeLatencyBucket(
+      firstBarVerdictLatencySamplesMs,
+    );
+
+    if (!rest && !firstBar) {
+      console.info(
+        '[MAIstro] No verdict-paint latency samples yet — play a wrong note during a live session first.',
+      );
+
+      return null;
+    }
+
+    if (firstBar) {
+      console.info(
+        `[MAIstro] First-bar capture-to-paint latency — median ${firstBar.median.toFixed(1)}ms, p95 ${firstBar.p95.toFixed(1)}ms, n=${firstBar.count} (target: <150ms)`,
+      );
+    } else {
+      console.info(
+        '[MAIstro] No first-bar samples yet.',
+      );
+    }
+
+    if (rest) {
+      console.info(
+        `[MAIstro] Steady-state capture-to-paint latency — median ${rest.median.toFixed(1)}ms, p95 ${rest.p95.toFixed(1)}ms, n=${rest.count} (target: <100ms)`,
+      );
+    } else {
+      console.info(
+        '[MAIstro] No steady-state (post-first-bar) samples yet.',
+      );
+    }
+
+    return { firstBar, rest };
+  };
+}
 
 /**
  * Every SVG element belonging to a rendered measure's notes, found
@@ -529,11 +642,38 @@ export default function ScoreViewer() {
   const practiceClockRef = useRef(null);
   const practiceBusyRef = useRef(false);
 
-  const {
-    sheet,
-    practiceBusy,
-    previewMeasures,
-  } = useMaistroStore();
+  // note_index -> that note's rendered <g> SVG element(s). Rebuilt
+  // after every OSMD render (initial render and resize — see
+  // buildNoteIndexElementMap) since a fresh render invalidates every
+  // previous element reference.
+  const noteIndexElementMapRef = useRef({});
+
+  // Verdicts queued by the maistro:note-verdict window event,
+  // flushed in a single requestAnimationFrame callback — see
+  // queueVerdictPaint. Several verdicts landing in the same frame
+  // (rare, but possible right after a resize/re-render repaint)
+  // produce one paint pass instead of one per event.
+  const pendingVerdictPaintsRef = useRef(new Map());
+  const verdictPaintFrameRef = useRef(null);
+
+  // Individual selectors, not a whole-store destructure: this
+  // component owns the OSMD instance and must NOT re-render at
+  // pitch_update frame rate (~40/sec). latestPitch, mistakes, and
+  // noteVerdicts all change that fast (or, for noteVerdicts, on
+  // every real-time wrong-note mark) — none of them are subscribed
+  // to here. Wrong-note painting instead happens imperatively via
+  // the maistro:note-verdict event (see the window listener below),
+  // fully outside React's render cycle; noteVerdicts is still read,
+  // but only non-reactively via useMaistroStore.getState(), at the
+  // handful of moments a full repaint is needed (initial render,
+  // resize, session reset).
+  const sheet = useMaistroStore((state) => state.sheet);
+  const practiceBusy = useMaistroStore(
+    (state) => state.practiceBusy,
+  );
+  const previewMeasures = useMaistroStore(
+    (state) => state.previewMeasures,
+  );
 
   const scoreTimeline = useMemo(
     () => buildScoreTimeline(sheet?.musicxml),
@@ -579,6 +719,16 @@ export default function ScoreViewer() {
     ];
     practiceClockRef.current = null;
     setMeasureHighlight(null);
+    noteIndexElementMapRef.current = {};
+    clearPlaybackPosition();
+    markElementMapNotReady();
+
+    if (verdictPaintFrameRef.current !== null) {
+      cancelAnimationFrame(verdictPaintFrameRef.current);
+      verdictPaintFrameRef.current = null;
+    }
+
+    pendingVerdictPaintsRef.current.clear();
   }, [sheet?.sheet_id]);
 
   // Recompute the highlight whenever the previewed selection
@@ -822,6 +972,202 @@ export default function ScoreViewer() {
     }
   }
 
+  /**
+   * Maps backend note_index -> the note's rendered <g> SVG
+   * element(s), by walking the live cursor through every distinct
+   * position already computed in cursorBeatTimeline (see
+   * buildOsmdCursorTimeline) — the same traversal the practice
+   * cursor itself uses, not a second one written from scratch.
+   *
+   * The backend's note_index numbers the flat sheet.notes list built
+   * during OMR: one entry per note-or-rest, in chronological order.
+   * For the monophonic, single-staff sheets MAIstro targets, that
+   * lines up exactly with the cursor's own "i-th distinct position"
+   * order, so no separate remapping table is needed — step N here is
+   * note_index N. A future multi-voice or chord sheet would need to
+   * revisit this assumption.
+   *
+   * This temporarily moves the live cursor to measure geometry, so
+   * it restores the cursor to wherever it actually was (e.g.
+   * mid-session) via the same moveCursorToIndex used everywhere else
+   * — this is a measurement pass, not a visible cursor jump.
+   */
+  function buildNoteIndexElementMap(osmd, cursorBeatTimeline) {
+    const map = {};
+
+    if (!osmd?.cursor) return map;
+
+    const stepCount = cursorBeatTimeline?.length || 0;
+
+    if (stepCount === 0) return map;
+
+    const restoreIndex = cursorIndexRef.current;
+
+    try {
+      osmd.cursor.reset();
+
+      for (
+        let step = 0;
+        step < stepCount;
+        step += 1
+      ) {
+        const graphicalNotes =
+          osmd.cursor.GNotesUnderCursor?.() || [];
+
+        const elements = graphicalNotes
+          .map((graphicalNote) =>
+            graphicalNote?.getSVGGElement?.(),
+          )
+          .filter((element) => element?.isConnected);
+
+        if (elements.length > 0) {
+          map[step] = elements;
+        }
+
+        if (step < stepCount - 1) {
+          osmd.cursor.next();
+        }
+      }
+
+      cursorIndexRef.current = stepCount - 1;
+    } catch {
+      // Best-effort — leave whatever was collected before the error.
+    }
+
+    moveCursorToIndex(restoreIndex);
+
+    // Diagnostic for the index-space-mismatch hypothesis: if the
+    // cursor's own step count doesn't match the backend's total note
+    // count for this sheet, note_index values the backend echoes
+    // back (which count over its own notes_json) can land on cursor
+    // steps this map never populated — the lookup in
+    // flushPendingVerdictPaints then silently finds nothing and the
+    // note never turns red. Logged once per (re)build, not per
+    // frame, so it's always on rather than needing a debug flag.
+    const backendNoteCount = Array.isArray(sheet?.notes)
+      ? sheet.notes.length
+      : null;
+
+    if (
+      backendNoteCount !== null &&
+      backendNoteCount !== stepCount
+    ) {
+      console.warn(
+        `[MAIstro] Cursor step count (${stepCount}) does not match the backend's note count (${backendNoteCount}) for this sheet — ` +
+        'note_index values from the backend may not resolve to an SVG element, silently dropping some wrong-note marks.',
+      );
+    }
+
+    return map;
+  }
+
+  /**
+   * Bulk repaint: (re)applies every verdict currently in the store
+   * against whatever's currently in noteIndexElementMapRef. Used only
+   * for the handful of moments a FULL repaint is needed — right after
+   * rebuilding the element map (initial render, resize — a fresh OSMD
+   * render invalidates every previously painted element) and when
+   * clearing marks for a new session/sheet (see handleReset and the
+   * sheet-change effect). Not on the real-time per-frame path — a
+   * single newly-decided verdict is painted directly by
+   * flushPendingVerdictPaints instead, without touching every other
+   * note or going through React.
+   */
+  function applyNoteVerdicts(verdicts) {
+    const map = noteIndexElementMapRef.current;
+
+    Object.entries(map).forEach(
+      ([noteIndex, elements]) => {
+        const isWrong =
+          verdicts?.[noteIndex] === 'wrong';
+
+        elements.forEach((element) => {
+          element.classList.toggle(
+            WRONG_NOTE_CLASS,
+            isWrong,
+          );
+        });
+      },
+    );
+  }
+
+  /**
+   * Real-time path for a single note's wrong verdict (see
+   * Controls.jsx recordNoteVerdictFrame, which dispatches
+   * maistro:note-verdict the instant a note crosses the
+   * consecutive-wrong-frame threshold). Deliberately bypasses React
+   * entirely: no state/props, no re-render, just an O(1) lookup in
+   * the already-cached noteIndexElementMapRef and a direct classList
+   * write. Multiple verdicts queued within the same animation frame
+   * are flushed together in flushPendingVerdictPaints, so N verdicts
+   * landing at once cost one paint, not N. This callback never reads
+   * layout (no getBoundingClientRect etc.) — only getGraphicalNoteRect
+   * (the practice cursor's geometry) does that, in its own separate
+   * rAF loop — so this path can never be the cause of a
+   * write-then-forced-reflow stall.
+   */
+  function queueVerdictPaint(
+    noteIndex,
+    verdict,
+    decidedAtMs,
+    isFirstBar,
+  ) {
+    pendingVerdictPaintsRef.current.set(String(noteIndex), {
+      verdict,
+      decidedAtMs,
+      isFirstBar,
+    });
+
+    if (verdictPaintFrameRef.current !== null) return;
+
+    verdictPaintFrameRef.current = requestAnimationFrame(
+      flushPendingVerdictPaints,
+    );
+  }
+
+  function flushPendingVerdictPaints() {
+    verdictPaintFrameRef.current = null;
+
+    const pending = pendingVerdictPaintsRef.current;
+    pendingVerdictPaintsRef.current = new Map();
+
+    const paintedAtMs = performance.now();
+
+    pending.forEach(({ verdict, decidedAtMs, isFirstBar }, noteIndex) => {
+      const elements =
+        noteIndexElementMapRef.current[noteIndex];
+
+      if (!elements) {
+        // This is the failure mode Hypothesis 3 describes: a verdict
+        // was decided (the backend resolved a note_index and this
+        // component queued a paint for it) but nothing in the cached
+        // map answers to that index, so the mark is silently
+        // dropped — the note stays black with no error. Always
+        // logged, not gated behind a debug flag, since it should
+        // never happen and is cheap when it doesn't.
+        console.warn(
+          `[MAIstro] Wrong-note mark for note_index=${noteIndex} has no matching SVG element — mark dropped silently. ` +
+          `Element map currently has ${Object.keys(noteIndexElementMapRef.current).length} entries.`,
+        );
+
+        return;
+      }
+
+      const isWrong = verdict === 'wrong';
+
+      elements.forEach((element) => {
+        element.classList.toggle(WRONG_NOTE_CLASS, isWrong);
+      });
+
+      if (typeof decidedAtMs === 'number') {
+        recordVerdictLatencySample(
+          paintedAtMs - decidedAtMs,
+          isFirstBar,
+        );
+      }
+    });
+  }
+
   function runCursorClock() {
     const clock = practiceClockRef.current;
 
@@ -833,18 +1179,42 @@ export default function ScoreViewer() {
       return;
     }
 
-    const millisecondsPerBeat =
-      60000 / clock.tempo;
+    const secondsPerBeat = 60 / clock.tempo;
+    const millisecondsPerBeat = secondsPerBeat * 1000;
 
-    const elapsedBeats = Math.min(
-      clock.totalBeats,
-      Math.max(
-        0,
-        (performance.now() -
-          clock.startPerformanceMs) /
-        millisecondsPerBeat,
-      ),
-    );
+    // Prefer the same AudioContext clock the metronome/reference
+    // tones are actually scheduled against (see audioClock.js) over
+    // performance.now(). Both clocks start in sync, but they're not
+    // the same physical clock and drift apart at a small, nonzero,
+    // machine-dependent rate — a rAF loop keyed to performance.now()
+    // will gradually pull ahead of or fall behind what the musician
+    // actually hears, and the error compounds over the piece. Only
+    // fall back to performance.now() if no AudioContext exists yet
+    // (shouldn't happen once a session's running — ensureClickContext
+    // is always awaited first — but this keeps the clock from
+    // breaking rather than silently misbehaving if it ever does).
+    const audioClockNow = getAudioClockTime();
+
+    const elapsedBeats =
+      audioClockNow !== null &&
+        typeof clock.startAudioTime === 'number'
+        ? Math.min(
+          clock.totalBeats,
+          Math.max(
+            0,
+            (audioClockNow - clock.startAudioTime) /
+            secondsPerBeat,
+          ),
+        )
+        : Math.min(
+          clock.totalBeats,
+          Math.max(
+            0,
+            (performance.now() -
+              clock.startPerformanceMs) /
+            millisecondsPerBeat,
+          ),
+        );
 
     const playbackStepIndex =
       findCursorIndexAtBeat(
@@ -867,8 +1237,31 @@ export default function ScoreViewer() {
     }
 
     if (elapsedBeats < clock.totalBeats) {
+      // Published every frame so Controls.jsx can tag each outgoing
+      // microphone frame with exactly the note the cursor is showing
+      // right now — see playbackPosition.js. targetSourceCursorIndex
+      // is already repeat-aware and Targeted-Practice-aware (it's
+      // the very value moveCursorToIndex above uses), so this can't
+      // diverge from what's on screen the way a second,
+      // independently-computed backend timeline could.
+      setPlaybackPosition({
+        noteIndex: targetSourceCursorIndex,
+        elapsedBeats,
+        updatedAtMs: performance.now(),
+      });
+
       cursorAnimationFrameRef.current =
         requestAnimationFrame(runCursorClock);
+    } else {
+      // Past the final note — deliberately cleared rather than left
+      // pointing at the last note. Freezing on the last index here
+      // would reproduce, on the frontend, the exact end-of-piece bug
+      // being fixed on the backend (expected_note_at_elapsed holding
+      // the last note indefinitely): any mic frames captured after
+      // the piece ends but before "End Practice" is clicked would
+      // otherwise keep getting scored against a note that isn't
+      // sounding anymore.
+      clearPlaybackPosition();
     }
   }
 
@@ -883,6 +1276,13 @@ export default function ScoreViewer() {
         Number(
           event?.detail?.startPerformanceMs,
         ) || performance.now(),
+      // See runCursorClock — this is the primary clock reference;
+      // startPerformanceMs above only backs it up if no AudioContext
+      // is available.
+      startAudioTime:
+        typeof event?.detail?.startAudioTime === 'number'
+          ? event.detail.startAudioTime
+          : null,
       totalBeats:
         Number(event?.detail?.totalBeats) ||
         scoreTimeline.totalBeats,
@@ -1074,6 +1474,18 @@ export default function ScoreViewer() {
             );
 
           hideNativeCursor(osmd, container);
+
+          noteIndexElementMapRef.current =
+            buildNoteIndexElementMap(
+              osmd,
+              cursorBeatTimelineRef.current,
+            );
+
+          applyNoteVerdicts(
+            useMaistroStore.getState().noteVerdicts,
+          );
+
+          markElementMapReady();
         }
 
         setRenderState('ready');
@@ -1220,6 +1632,23 @@ export default function ScoreViewer() {
         // re-sync.
         refreshCursorVisual(50);
         refreshMeasureHighlights(50);
+
+        // The re-render also invalidated every note <g> element the
+        // wrong-note map was pointing to, and any color already
+        // applied to them is gone along with the old elements —
+        // rebuild the map against the new SVG and repaint from the
+        // store immediately, so marks survive the resize.
+        noteIndexElementMapRef.current =
+          buildNoteIndexElementMap(
+            osmd,
+            cursorBeatTimelineRef.current,
+          );
+
+        applyNoteVerdicts(
+          useMaistroStore.getState().noteVerdicts,
+        );
+
+        markElementMapReady();
       }, 200);
     });
 
@@ -1253,6 +1682,24 @@ export default function ScoreViewer() {
           indicatorRef.current.style.display = 'none';
         }
       }
+
+      // Fires on every new session start (onStartWithCountIn calls
+      // resetPractice() — which zeroes the store's noteVerdicts —
+      // before dispatching this event), so the store is already
+      // empty by the time this runs. A full repaint against that
+      // empty map is what actually clears last session's red marks
+      // off the score.
+      pendingVerdictPaintsRef.current.clear();
+
+      applyNoteVerdicts(
+        useMaistroStore.getState().noteVerdicts,
+      );
+
+      // The new session's cursor clock hasn't published its first
+      // position yet at this point (handlePracticeStart hasn't run
+      // for it), so any leftover value from the session that just
+      // ended must not linger and get attached to an early mic frame.
+      clearPlaybackPosition();
     }
 
     function handleComplete() {
@@ -1270,6 +1717,12 @@ export default function ScoreViewer() {
         finalPlaybackStep
           ?.sourceCursorIndex ?? 0,
       );
+
+      // Belt-and-suspenders alongside runCursorClock's own
+      // end-of-piece clear: this timer and that rAF loop are
+      // scheduled independently (setTimeout vs requestAnimationFrame)
+      // and can settle a frame or two apart.
+      clearPlaybackPosition();
     }
 
     function handleStop() {
@@ -1278,11 +1731,36 @@ export default function ScoreViewer() {
       stopCursorClock({
         hideIndicator: true,
       });
+
+      // Practice ended mid-piece (before naturally reaching the end,
+      // where runCursorClock would have cleared it already) — cancel
+      // any leftover position so it can't attach to a stray mic frame
+      // that arrives in the brief window before the socket closes.
+      clearPlaybackPosition();
+    }
+
+    function handleNoteVerdict(event) {
+      const { noteIndex, verdict, decidedAtMs, isFirstBar } =
+        event?.detail || {};
+
+      if (noteIndex == null) return;
+
+      queueVerdictPaint(
+        noteIndex,
+        verdict,
+        decidedAtMs,
+        isFirstBar,
+      );
     }
 
     window.addEventListener(
       'maistro:practice-reset',
       handleReset,
+    );
+
+    window.addEventListener(
+      'maistro:note-verdict',
+      handleNoteVerdict,
     );
 
     window.addEventListener(
@@ -1313,9 +1791,21 @@ export default function ScoreViewer() {
     return () => {
       cancelCursorAnimation();
 
+      if (verdictPaintFrameRef.current !== null) {
+        cancelAnimationFrame(verdictPaintFrameRef.current);
+        verdictPaintFrameRef.current = null;
+      }
+
+      pendingVerdictPaintsRef.current.clear();
+
       window.removeEventListener(
         'maistro:practice-reset',
         handleReset,
+      );
+
+      window.removeEventListener(
+        'maistro:note-verdict',
+        handleNoteVerdict,
       );
 
       window.removeEventListener(

@@ -21,6 +21,29 @@ PITCH_FRAME_MS = int(os.getenv("MAISTRO_PITCH_FRAME_MS", "25"))
 PITCH_TOLERANCE_CENTS = float(os.getenv("MAISTRO_PITCH_TOLERANCE_CENTS", "50"))
 PITCH_CONFIDENCE_MIN = float(os.getenv("MAISTRO_PITCH_CONFIDENCE_MIN", "0.30"))
 
+# The browser audio source now streams much smaller chunks than
+# before (256-512 samples / ~5-10ms per AudioWorklet frame, down from
+# ScriptProcessorNode's 2048/~43ms) so the mark can be decided sooner.
+# _estimate_yin needs at least 40ms of audio to produce a stable
+# estimate, so the backend keeps a rolling buffer of recent samples
+# per connection and runs inference on the trailing window of this
+# many milliseconds every time a new chunk arrives, instead of
+# analyzing each small chunk in isolation (which would mean padding
+# it mostly with silence — see practice_ws's rolling buffer). Kept
+# comfortably above the 40ms floor so estimate() is never analyzing a
+# padded window in steady state.
+PITCH_ANALYSIS_WINDOW_MS = int(
+    os.getenv("MAISTRO_PITCH_ANALYSIS_WINDOW_MS", "45")
+)
+
+# Opt-in per-frame logging for verifying frontend/backend note-index
+# alignment (frontend-supplied note_index vs. what the backend
+# actually resolved, plus the frontend->backend arrival delay). Off
+# by default — this is a manual-testing aid, not a production log.
+DEBUG_PITCH_ALIGNMENT = os.getenv(
+    "MAISTRO_DEBUG_PITCH_ALIGNMENT", "0"
+).strip().lower() in ("1", "true", "yes")
+
 # Audiveris can run either locally through CLI or remotely through a laptop OMR microservice.
 AUDIVERIS_CMD = os.getenv("AUDIVERIS_CMD", "Audiveris")
 AUDIVERIS_TIMEOUT_SECONDS = int(os.getenv("AUDIVERIS_TIMEOUT_SECONDS", "180"))

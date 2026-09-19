@@ -41,3 +41,12 @@ body {
 .maistro-right-rail * {
   font-variant-numeric: tabular-nums;
 }
+
+/* Wrong-note marking during a practice session — see ScoreViewer.jsx
+   applyNoteVerdicts. Rose palette matches FeedbackOverlay.jsx's
+   mistake styling (rose-500 fill, rose-600 stroke). Only wrong notes
+   are painted; correct notes are left at their default color. */
+.maistro-note-wrong path {
+  fill: #f43f5e;
+  stroke: #e11d48;
+}

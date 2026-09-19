@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import struct
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -20,6 +21,7 @@ from .model import (
     PitchEstimator,
     expected_note_at_elapsed,
     measure_time_bounds,
+    note_at_index,
     resolve_targeted_elapsed,
 )
 from .schemas import (
@@ -776,12 +778,65 @@ def get_practice_history():
 # PITCH COMPARISON
 # ============================================================
 
+# Distinguishes "the caller didn't pass note_index_override at all"
+# (fall back to the elapsed-time clock — the hardware audio source,
+# which has no frontend cursor to ask) from "the caller explicitly
+# passed None" (the frontend's cursor says there's no active note
+# right now — a rest, or past the end of the piece — and that must
+# be trusted rather than papered over with an elapsed-time guess).
+_NOTE_INDEX_NOT_PROVIDED = object()
+
+# Binary audio_frame wire format (replaces the old JSON
+# {"type":"audio_frame","audio":[...]} shape for the browser audio
+# source — see Controls.jsx's AudioWorklet capture path). A JSON
+# float array of ~1200-2048 samples cost ~40KB of serialization and
+# parse work per frame; a fixed binary header plus raw Int16 PCM cuts
+# that by roughly 10x. Layout, little-endian:
+#   uint32  sample_rate
+#   int32   note_index      (_AUDIO_FRAME_NOTE_INDEX_NULL means "none")
+#   float64 captured_at_ms  (frontend performance.now() at capture)
+#   int16[] pcm samples     (remaining bytes)
+_AUDIO_FRAME_HEADER = struct.Struct("<Iid")
+_AUDIO_FRAME_NOTE_INDEX_NULL = -1
+
+
+def _decode_binary_audio_frame(
+    data: bytes,
+) -> tuple[int, int | None, float | None, np.ndarray]:
+    header_size = _AUDIO_FRAME_HEADER.size
+
+    if len(data) < header_size:
+        raise ValueError("Audio frame is shorter than its header")
+
+    sample_rate, raw_note_index, captured_at_ms = (
+        _AUDIO_FRAME_HEADER.unpack_from(data, 0)
+    )
+
+    note_index = (
+        None
+        if raw_note_index == _AUDIO_FRAME_NOTE_INDEX_NULL
+        else raw_note_index
+    )
+
+    # estimate() already normalizes and tolerates integer-looking PCM
+    # input (see PitchEstimator.estimate's peak-normalization branch),
+    # so these are handed through as raw int16-range values cast to
+    # float32 rather than divided down to [-1, 1] first.
+    samples = np.frombuffer(
+        data[header_size:], dtype="<i2"
+    ).astype(np.float32)
+
+    return sample_rate, note_index, captured_at_ms, samples
+
+
 def _build_pitch_messages(
     session: dict,
     notes: list[dict],
     elapsed: float,
     frequency: float,
     confidence: float,
+    note_index_override: int | None = _NOTE_INDEX_NOT_PROVIDED,
+    captured_at_ms: float | None = None,
 ) -> list[dict]:
 
     tempo = int(
@@ -801,14 +856,32 @@ def _build_pitch_messages(
     ]
 
     # --------------------------------------------------------
-    # Get current WRITTEN note from the score
+    # Get current WRITTEN note from the score.
+    #
+    # The browser audio source's frontend maintains its own
+    # repeat-aware, Targeted-Practice-aware playback cursor (see
+    # playbackPosition.js) and knows exactly which note is active far
+    # more reliably than this server can infer from elapsed time:
+    # elapsed here is measured from when the WebSocket connected (not
+    # from when the musician actually started playing) and absorbs
+    # network/serialization jitter frame to frame, and
+    # expected_note_at_elapsed has no notion of repeats at all. When
+    # the frontend supplies a note index, it wins outright. The
+    # elapsed-time lookup remains as the only option for the hardware
+    # audio source, which has no frontend cursor to ask.
     # --------------------------------------------------------
 
-    expected = expected_note_at_elapsed(
-        notes,
-        elapsed,
-        tempo,
-    )
+    if note_index_override is not _NOTE_INDEX_NOT_PROVIDED:
+        expected = note_at_index(
+            notes,
+            note_index_override,
+        )
+    else:
+        expected = expected_note_at_elapsed(
+            notes,
+            elapsed,
+            tempo,
+        )
 
     written_freq = (
         expected.get("frequency")
@@ -920,6 +993,14 @@ def _build_pitch_messages(
         "note_index": note_index,
         "timestamp": elapsed,
 
+        # Echoed straight back from the frontend's own capture-time
+        # timestamp (see _decode_binary_audio_frame /
+        # Controls.jsx's AudioWorklet path) so the frontend can
+        # measure true end-to-end capture-to-paint latency, not just
+        # its own send time — None on the hardware audio source,
+        # which has no frontend-side capture timestamp to echo.
+        "captured_at_ms": captured_at_ms,
+
         "engine": pitch_estimator.engine,
     }
 
@@ -981,6 +1062,54 @@ def _build_pitch_messages(
         )
 
     return messages
+
+
+def _log_pitch_alignment(
+    frontend_note_index,
+    messages: list[dict],
+    elapsed: float,
+    captured_at_ms,
+) -> None:
+    """
+    Opt-in diagnostic for MAISTRO_DEBUG_PITCH_ALIGNMENT=1 — verifying
+    the frontend/backend note-index alignment fix. Prints the
+    frontend-supplied cursor position, what the backend actually
+    resolved (echoed back in the pitch_update message), the server's
+    own elapsed-time clock, and the frontend->backend delay, so all of
+    it can be compared side by side against the visual cursor during
+    a live session (see Controls.jsx's matching
+    VITE_DEBUG_PITCH_ALIGNMENT log).
+
+    backlog_ms mixes two different processes' clocks (frontend
+    performance.now() vs. this server's time.monotonic()), so its
+    absolute value carries a constant, meaningless epoch offset —
+    only whether it GROWS over the course of a session is diagnostic
+    of the frame-processing backlog described in the task; a fixed
+    value just reflects that offset.
+    """
+
+    resolved_note_index = (
+        messages[0].get("note_index") if messages else None
+    )
+
+    if isinstance(captured_at_ms, (int, float)):
+        backlog_label = (
+            f"{time.monotonic() * 1000.0 - captured_at_ms:.1f}ms"
+        )
+    else:
+        backlog_label = "n/a"
+
+    frontend_label = (
+        "n/a"
+        if frontend_note_index is _NOTE_INDEX_NOT_PROVIDED
+        else frontend_note_index
+    )
+
+    print(
+        f"[align] frontend_note_index={frontend_label} "
+        f"resolved_note_index={resolved_note_index} "
+        f"elapsed={elapsed:.3f}s backlog={backlog_label}"
+    )
 
 
 # ============================================================
@@ -1178,12 +1307,147 @@ async def practice_ws(
 
         else:
 
+            # Per-connection rolling buffer: the AudioWorklet capture
+            # path (see Controls.jsx) now emits much smaller chunks
+            # (256-512 samples / ~5-10ms) than the old
+            # ScriptProcessorNode (2048 samples / ~43ms) so a mark can
+            # be decided sooner, but _estimate_yin needs at least 40ms
+            # of audio to produce a stable estimate. Rather than
+            # analyzing each small chunk in isolation — which would
+            # mean padding it mostly with silence — every new chunk is
+            # appended here and inference runs on the trailing
+            # PITCH_ANALYSIS_WINDOW_MS of audio, so each decision still
+            # sees a full analysis window even though decisions now
+            # arrive every 5-10ms.
+            rolling_audio = np.zeros(0, dtype=np.float32)
+            rolling_sample_rate: int | None = None
+
             while True:
 
-                raw = await websocket.receive_text()
+                message = await websocket.receive()
+
+                if message["type"] == "websocket.disconnect":
+                    return
+
+                raw_bytes = message.get("bytes")
+                raw_text = message.get("text")
+
+                # ------------------------------------------------
+                # Binary audio frame (see _decode_binary_audio_frame)
+                # ------------------------------------------------
+
+                if raw_bytes is not None:
+
+                    try:
+                        (
+                            sample_rate,
+                            frontend_note_index,
+                            captured_at_ms,
+                            samples,
+                        ) = _decode_binary_audio_frame(raw_bytes)
+
+                    except (ValueError, struct.error):
+
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "code": "BAD_AUDIO_FRAME",
+                                "message": (
+                                    "Binary audio frame was "
+                                    "malformed"
+                                ),
+                            }
+                        )
+
+                        continue
+
+                    # None (the frontend field is genuinely absent) is
+                    # never sent over this binary path — every frame
+                    # carries a note_index (possibly the null
+                    # sentinel) — so any value here is a real,
+                    # explicit override, unlike the old JSON path's
+                    # "key might not exist at all" case.
+                    if frontend_note_index is None:
+                        note_index_override = None
+                    else:
+                        note_index_override = frontend_note_index
+
+                    if (
+                        rolling_sample_rate != sample_rate
+                        or rolling_audio.size == 0
+                    ):
+                        # Sample rate changed (shouldn't normally
+                        # happen mid-session) or this is the first
+                        # frame — start the window fresh rather than
+                        # mixing samples recorded at different rates.
+                        rolling_audio = samples.copy()
+                        rolling_sample_rate = sample_rate
+                    else:
+                        rolling_audio = np.concatenate(
+                            (rolling_audio, samples)
+                        )
+
+                    window_samples = int(
+                        sample_rate
+                        * settings.PITCH_ANALYSIS_WINDOW_MS
+                        / 1000
+                    )
+
+                    if rolling_audio.size > window_samples:
+                        rolling_audio = rolling_audio[
+                            -window_samples:
+                        ]
+
+                    result = pitch_estimator.estimate(
+                        rolling_audio,
+                        sample_rate,
+                    )
+
+                    if result is None:
+                        continue
+
+                    raw_elapsed = (
+                        time.monotonic()
+                        - start_monotonic
+                    )
+
+                    elapsed = resolve_targeted_elapsed(
+                        resolved_segment_bounds,
+                        raw_elapsed,
+                    )
+
+                    messages = _build_pitch_messages(
+                        session,
+                        notes,
+                        elapsed,
+                        result.frequency,
+                        result.confidence,
+                        note_index_override=note_index_override,
+                        captured_at_ms=captured_at_ms,
+                    )
+
+                    if settings.DEBUG_PITCH_ALIGNMENT:
+                        _log_pitch_alignment(
+                            note_index_override,
+                            messages,
+                            elapsed,
+                            captured_at_ms,
+                        )
+
+                    for msg in messages:
+                        await websocket.send_json(msg)
+
+                    continue
+
+                # ------------------------------------------------
+                # JSON control message (end / metronome_click)
+                # ------------------------------------------------
+
+                if raw_text is None:
+                    continue
 
                 try:
-                    msg = json.loads(raw)
+                    msg = json.loads(raw_text)
 
                 except json.JSONDecodeError:
 
@@ -1201,19 +1465,11 @@ async def practice_ws(
 
                 msg_type = msg.get("type")
 
-                # ------------------------------------------------
-                # End practice
-                # ------------------------------------------------
-
                 if msg_type == "end":
 
                     await websocket.close()
 
                     return
-
-                # ------------------------------------------------
-                # Metronome acknowledgement
-                # ------------------------------------------------
 
                 if msg_type == "metronome_click":
 
@@ -1226,77 +1482,16 @@ async def practice_ws(
 
                     continue
 
-                # ------------------------------------------------
-                # Audio frame
-                # ------------------------------------------------
-
-                if msg_type != "audio_frame":
-
-                    await websocket.send_json(
-                        {
-                            "type": "error",
-                            "code": "UNKNOWN_MESSAGE",
-                            "message": (
-                                "Unknown message type: "
-                                f"{msg_type}"
-                            ),
-                        }
-                    )
-
-                    continue
-
-                audio = msg.get("audio") or []
-
-                sample_rate = int(
-                    msg.get("sample_rate")
-                    or settings.AUDIO_SAMPLE_RATE
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "code": "UNKNOWN_MESSAGE",
+                        "message": (
+                            "Unknown message type: "
+                            f"{msg_type}"
+                        ),
+                    }
                 )
-
-                result = pitch_estimator.estimate(
-                    np.asarray(
-                        audio,
-                        dtype=np.float32,
-                    ),
-                    sample_rate,
-                )
-
-                if result is None:
-
-                    await websocket.send_json(
-                        {
-                            "type": "error",
-                            "code": (
-                                "PITCH_ESTIMATION_FAILED"
-                            ),
-                            "message": (
-                                "Could not estimate "
-                                "pitch from audio frame"
-                            ),
-                        }
-                    )
-
-                    continue
-
-                raw_elapsed = (
-                    time.monotonic()
-                    - start_monotonic
-                )
-
-                elapsed = resolve_targeted_elapsed(
-                    resolved_segment_bounds,
-                    raw_elapsed,
-                )
-
-                messages = _build_pitch_messages(
-                    session,
-                    notes,
-                    elapsed,
-                    result.frequency,
-                    result.confidence,
-                )
-
-                for msg in messages:
-                    await websocket.send_json(msg)
 
     except WebSocketDisconnect:
 

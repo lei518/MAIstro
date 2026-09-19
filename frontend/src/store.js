@@ -26,6 +26,15 @@ export const useMaistroStore = create((set, get) => ({
   // undimmed.
   previewMeasures: null,
 
+  // Per-note wrong/correct verdicts, keyed by the backend's
+  // note_index (see pitch_update messages). Decided from majority
+  // vote across many frames — see Controls.jsx recordNoteVerdictFrame
+  // — and rendered as red noteheads directly on the score (see
+  // ScoreViewer.jsx applyNoteVerdicts). Persists after a session
+  // ends so the musician can review it alongside the Practice
+  // Result; cleared on a new session or a new sheet.
+  noteVerdicts: {},
+
   wsStatus: 'disconnected',
 
   // Selected instrument — canonical id string ('flute',
@@ -74,6 +83,7 @@ export const useMaistroStore = create((set, get) => ({
       stats: null,
       resultModalOpen: false,
       previewMeasures: null,
+      noteVerdicts: {},
     }),
 
   setTempo: (tempo) => set({ tempo }),
@@ -106,6 +116,14 @@ export const useMaistroStore = create((set, get) => ({
 
   setPreviewMeasures: (previewMeasures) =>
     set({ previewMeasures }),
+
+  setNoteVerdict: (noteIndex, verdict) =>
+    set((state) => ({
+      noteVerdicts: {
+        ...state.noteVerdicts,
+        [noteIndex]: verdict,
+      },
+    })),
 
   setWsStatus: (wsStatus) => set({ wsStatus }),
 
@@ -146,6 +164,7 @@ export const useMaistroStore = create((set, get) => ({
       stats: null,
       resultModalOpen: false,
       previewMeasures: null,
+      noteVerdicts: {},
       practicePaused: false,
     }),
 }));
