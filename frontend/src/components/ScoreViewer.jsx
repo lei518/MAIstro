@@ -30,6 +30,7 @@ const MEASURE_HIGHLIGHT_PADDING_PX = 6;
 // fill/stroke rule (Tailwind rose palette, matching
 // FeedbackOverlay.jsx's mistake styling).
 const WRONG_NOTE_CLASS = 'maistro-note-wrong';
+const OUT_OF_TUNE_CLASS = 'maistro-note-out-of-tune';
 
 // ------------------------------------------------------------------
 // Wrong-note paint latency instrumentation (verification only)
@@ -1078,13 +1079,17 @@ export default function ScoreViewer() {
 
     Object.entries(map).forEach(
       ([noteIndex, elements]) => {
-        const isWrong =
-          verdicts?.[noteIndex] === 'wrong';
+        const verdict = verdicts?.[noteIndex];
 
         elements.forEach((element) => {
           element.classList.toggle(
             WRONG_NOTE_CLASS,
-            isWrong,
+            verdict === 'wrong',
+          );
+
+          element.classList.toggle(
+            OUT_OF_TUNE_CLASS,
+            verdict === 'out_of_tune',
           );
         });
       },
@@ -1125,11 +1130,50 @@ export default function ScoreViewer() {
     );
   }
 
+  /**
+   * OSMD's autoResize re-renders the whole score ~200 ms after ANY window
+   * resize (including the synthetic resize event fired above after this
+   * component's own render()), and it does that without telling us. Every
+   * note <g> element is replaced, so the cached note-index -> element map
+   * silently points at DETACHED elements: toggling a class on them
+   * changes nothing on screen and logs nothing, so wrong-note marks never
+   * appear. If the cache is stale, rebuild it from the live SVG and
+   * repaint every verdict that is already in the store.
+   * Returns true when it had to rebuild.
+   */
+  function refreshElementMapIfStale() {
+    const osmd = osmdRef.current;
+
+    if (!osmd) return false;
+
+    const sample = Object.values(
+      noteIndexElementMapRef.current,
+    )[0]?.[0];
+
+    if (!sample || sample.isConnected) return false;
+
+    noteIndexElementMapRef.current =
+      buildNoteIndexElementMap(
+        osmd,
+        cursorBeatTimelineRef.current,
+      );
+
+    applyNoteVerdicts(
+      useMaistroStore.getState().noteVerdicts,
+    );
+
+    return true;
+  }
+
   function flushPendingVerdictPaints() {
     verdictPaintFrameRef.current = null;
 
     const pending = pendingVerdictPaintsRef.current;
     pendingVerdictPaintsRef.current = new Map();
+
+    // The verdict that triggered this paint may have been decided after OSMD
+    // silently re-rendered; make sure the map points at live elements first.
+    refreshElementMapIfStale();
 
     const paintedAtMs = performance.now();
 
@@ -1153,10 +1197,9 @@ export default function ScoreViewer() {
         return;
       }
 
-      const isWrong = verdict === 'wrong';
-
       elements.forEach((element) => {
-        element.classList.toggle(WRONG_NOTE_CLASS, isWrong);
+        element.classList.toggle(WRONG_NOTE_CLASS, verdict === 'wrong');
+        element.classList.toggle(OUT_OF_TUNE_CLASS, verdict === 'out_of_tune');
       });
 
       if (typeof decidedAtMs === 'number') {
@@ -1388,6 +1431,8 @@ export default function ScoreViewer() {
 
     let cancelled = false;
     let osmd = null;
+    let domObserver = null;
+    let domRepaintTimer = null;
 
     /*
      * React.StrictMode runs effects twice in development.
@@ -1486,6 +1531,22 @@ export default function ScoreViewer() {
           );
 
           markElementMapReady();
+
+          // OSMD re-renders itself on window resize (see
+          // refreshElementMapIfStale). Watch for its SVG being replaced and
+          // rebuild the note map + repaint the marks once it settles.
+          domObserver = new MutationObserver(() => {
+            window.clearTimeout(domRepaintTimer);
+
+            domRepaintTimer = window.setTimeout(() => {
+              refreshElementMapIfStale();
+            }, 120);
+          });
+
+          domObserver.observe(renderHost, {
+            childList: true,
+            subtree: true,
+          });
         }
 
         setRenderState('ready');
@@ -1524,6 +1585,9 @@ export default function ScoreViewer() {
       cancelled = true;
 
       cancelCursorAnimation();
+
+      domObserver?.disconnect();
+      window.clearTimeout(domRepaintTimer);
 
       if (cursorRefreshTimerRef.current) {
         window.clearTimeout(

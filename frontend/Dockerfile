@@ -3,6 +3,9 @@ WORKDIR /app
 COPY frontend/package.json ./package.json
 RUN npm install
 COPY frontend ./
+# Build-time switch: 'browser' (mic in the browser) or 'hardware' (I2S mic on the Pi).
+ARG VITE_AUDIO_SOURCE=browser
+ENV VITE_AUDIO_SOURCE=$VITE_AUDIO_SOURCE
 RUN npm run build
 
 FROM nginx:1.27-alpine

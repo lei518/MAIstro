@@ -50,3 +50,11 @@ body {
   fill: #f43f5e;
   stroke: #e11d48;
 }
+
+/* Out-of-tune: the right note, played more than 50 but not more than 100 cents off pitch
+   (see PITCH_WRONG_NOTE_CENTS in backend/settings.py) -- a softer signal than a wrong note,
+   so it gets a milder, amber color rather than the same red as a genuine mistake. */
+.maistro-note-out-of-tune path {
+  fill: #f59e0b;
+  stroke: #d97706;
+}

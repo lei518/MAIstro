@@ -19,6 +19,16 @@ AUDIO_SAMPLE_RATE = int(os.getenv("MAISTRO_AUDIO_SAMPLE_RATE", "48000"))
 PITCH_SAMPLE_RATE = int(os.getenv("MAISTRO_PITCH_SAMPLE_RATE", "16000"))
 PITCH_FRAME_MS = int(os.getenv("MAISTRO_PITCH_FRAME_MS", "25"))
 PITCH_TOLERANCE_CENTS = float(os.getenv("MAISTRO_PITCH_TOLERANCE_CENTS", "50"))
+
+# Second pitch boundary, for a milder "right note, tune it" verdict rather than a flat
+# correct/wrong split. |cents| <= PITCH_TOLERANCE_CENTS is in tune (no mark). Between that
+# and PITCH_WRONG_NOTE_CENTS is the SAME note, played out of tune (amber). Beyond
+# PITCH_WRONG_NOTE_CENTS is treated as a different note entirely (red) -- 100 cents is one
+# semitone, the distance to the next note, so this is a musically meaningful line, not an
+# arbitrary one. It also widens the hardware source's own note-matching tolerance (see
+# TimingTolerantMatcher in main.py): a note played out of tune must still be recognised as
+# THAT note for timing/attribution purposes, not treated as some other, unrelated pitch.
+PITCH_WRONG_NOTE_CENTS = float(os.getenv("MAISTRO_PITCH_WRONG_NOTE_CENTS", "100"))
 PITCH_CONFIDENCE_MIN = float(os.getenv("MAISTRO_PITCH_CONFIDENCE_MIN", "0.30"))
 
 # The browser audio source now streams much smaller chunks than
@@ -35,6 +45,37 @@ PITCH_CONFIDENCE_MIN = float(os.getenv("MAISTRO_PITCH_CONFIDENCE_MIN", "0.30"))
 PITCH_ANALYSIS_WINDOW_MS = int(
     os.getenv("MAISTRO_PITCH_ANALYSIS_WINDOW_MS", "45")
 )
+
+# ---- Hardware (I2S microphone on the Pi) audio source --------------------
+# Analysis window for the hardware source. The default is one streamer block
+# (PITCH_FRAME_MS, 25 ms), i.e. the behaviour before this setting existed.
+# CREPE's native input is 64 ms, so a short window is zero padded. In synthetic tests
+# (clean harmonic tones, no real instrument) a 25 ms window gave the fewest false
+# mistakes on a played-through score, while 45-64 ms was steadier on held notes but
+# smeared note changes. Neither was clearly better, so judge it on real playing:
+#     MAISTRO_PITCH_HARDWARE_WINDOW_MS=45     (or 64)
+PITCH_HARDWARE_WINDOW_MS = int(
+    os.getenv("MAISTRO_PITCH_HARDWARE_WINDOW_MS", str(PITCH_FRAME_MS))
+)
+
+# Extra delay between the sound and the moment the backend sees it (ALSA buffer,
+# thread wake-up, inference). The window-centre correction is applied automatically;
+# this only adds a hand-tuned offset for the rest. 0 is a fine start.
+PITCH_HARDWARE_LATENCY_MS = float(os.getenv("MAISTRO_PITCH_HARDWARE_LATENCY_MS", "0"))
+
+# Which I2S slot carries the microphone: 0 = left (SEL pin to GND / unconnected),
+# 1 = right (SEL pin to 3.3 V). mic_test.py reports which channel is live.
+AUDIO_CHANNEL = int(os.getenv("MAISTRO_AUDIO_CHANNEL", "0"))
+
+# Keep the microphone stream open for the whole life of the backend. Opening the
+# I2S capture device can produce a startup thump/DC step, so it must not happen
+# in the middle of a practice session.
+AUDIO_KEEP_OPEN = os.getenv("MAISTRO_AUDIO_KEEP_OPEN", "1").strip().lower() in ("1", "true", "yes")
+
+# Optional silence gate for the hardware source (RMS of the analysis window,
+# full scale = 1.0). 0 disables it. Calibrate with mic_test.py: choose a value
+# between the room-noise level and the level of a quiet note.
+PITCH_MIN_RMS = float(os.getenv("MAISTRO_PITCH_MIN_RMS", "0"))
 
 # Opt-in per-frame logging for verifying frontend/backend note-index
 # alignment (frontend-supplied note_index vs. what the backend

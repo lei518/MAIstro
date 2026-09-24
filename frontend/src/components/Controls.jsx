@@ -97,22 +97,30 @@ let micStreamPaused = false;
 // caught by requiring a second consecutive frame to agree.
 const NOTE_VERDICT_CONFIDENCE_MIN = 0.7;
 
-// One wrong frame — down from 2 — is the single biggest latency win
-// available on the confirmation rule: at the ~5-10ms frame cadence
-// the AudioWorkletNode capture path now uses (see
-// pitchCaptureWorklet.js), even 2 consecutive frames would cost
-// far less than it used to at ScriptProcessorNode's ~43ms frames,
-// but 1 removes that wait entirely — the mark can land the instant a
-// single confident wrong reading arrives. The lost redundancy (a
-// single stray reading, e.g. a fast attack transient or a slide
-// between two notes, could now trigger a mark on its own) is the
-// trade this makes; NOTE_VERDICT_CONFIDENCE_MIN above is raised to
-// compensate. Named and kept as a constant specifically so it can be
-// tuned back up if false positives turn out to matter in practice —
-// that has to be judged from a real playing session, not guessed.
-const NOTE_VERDICT_CONSECUTIVE_WRONG = 1;
+// Raised back to 2 (from 1) for the hardware (Raspberry Pi I2S mic) audio
+// source. The 1-frame rule was tuned for the browser's AudioWorkletNode
+// capture at ~5-10ms/frame; the hardware source delivers a slower rolling-
+// window reading (see PITCH_HARDWARE_WINDOW_MS in backend/settings.py) that
+// covers more time per frame, so a single frame is more likely to land on
+// an attack transient. A real hardware playing session confirmed this in
+// practice (see the session behind this change): most red marks were a
+// single stray reading on an otherwise in-tune note (e.g. 1/38 confident
+// readings wrong) while the practice result's majority-vote scoring
+// correctly excluded them. The 2 genuinely wrong notes in that same
+// session had 10/10 and 20/23 wrong readings, comfortably clearing 2
+// consecutive frames. This still lands well under a note's duration; it
+// is NOT the same "wait for a majority" rule the practice result uses
+// (see the comment above this block) -- it is one extra frame's worth of
+// confirmation, not a different algorithm.
+const NOTE_VERDICT_CONSECUTIVE_WRONG = 2;
 
-let noteFrameStreaks = {}; // { [noteIndex]: consecutive wrong frame count }
+// Same confirmation count, for the milder amber (out-of-tune, same note) tier -- see
+// PITCH_WRONG_NOTE_CENTS in backend/settings.py and pitch_severity on the pitch_update
+// message. Kept as its own constant (rather than reusing the one above) so the two tiers
+// can be tuned independently if real playing data shows they need different values.
+const NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE = 2;
+
+let noteFrameStreaks = {}; // { [noteIndex]: { outOfTune, wrongNote } consecutive-frame counts }
 
 // Hypothesis-4 diagnostic (frame-count starvation on short notes):
 // tallies every incoming frame per note_index — not just the ones
@@ -164,6 +172,64 @@ function isNoteInFirstBar(noteIndex) {
   return measure === firstMeasure;
 }
 
+// ------------------------------------------------------------------
+// Rate-limited UI state updates
+//
+// pitch_update arrives ~40 times a second, and during a wrong note every wrong reading also brings a
+// 'mistake' message (~80 messages/s). Putting each one into the store re-renders this large component
+// (and everything that reads the store) every time. On a Raspberry Pi that saturates the browser's main
+// thread, so messages queue up and EVERYTHING waits behind them, including painting a wrong note red.
+//
+// recordNoteVerdictFrame still sees every single frame (it is cheap and decides the red marks); only
+// the React state that feeds the live-pitch panel and the recent-issues list is limited to ~10 updates
+// per second.
+// ------------------------------------------------------------------
+
+const UI_UPDATE_INTERVAL_MS = 100;
+
+let pendingLatestPitch = null;
+let pendingMistakes = [];
+let uiFlushTimerId = null;
+
+function queueUiUpdate(update, applyLatestPitch, applyMistake) {
+  if (update.pitch) pendingLatestPitch = update.pitch;
+
+  if (update.mistake) {
+    pendingMistakes.push(update.mistake);
+
+    if (pendingMistakes.length > 50) {
+      pendingMistakes = pendingMistakes.slice(-50);
+    }
+  }
+
+  if (uiFlushTimerId !== null) return;
+
+  uiFlushTimerId = window.setTimeout(() => {
+    uiFlushTimerId = null;
+
+    const pitch = pendingLatestPitch;
+    const mistakes = pendingMistakes;
+
+    pendingLatestPitch = null;
+    pendingMistakes = [];
+
+    // Oldest first, so the newest mistake ends up at the top of the list.
+    mistakes.forEach(applyMistake);
+
+    if (pitch) applyLatestPitch(pitch);
+  }, UI_UPDATE_INTERVAL_MS);
+}
+
+function cancelQueuedUiUpdates() {
+  if (uiFlushTimerId !== null) {
+    window.clearTimeout(uiFlushTimerId);
+    uiFlushTimerId = null;
+  }
+
+  pendingLatestPitch = null;
+  pendingMistakes = [];
+}
+
 function recordNoteVerdictFrame(msg) {
   const noteIndex = msg.note_index;
 
@@ -181,7 +247,7 @@ function recordNoteVerdictFrame(msg) {
       '[align] frontend_now=%s backend_resolved=%s streak=%d',
       getPlaybackPosition().noteIndex,
       noteIndex,
-      noteFrameStreaks[noteIndex] || 0,
+      noteFrameStreaks[noteIndex]?.wrongNote || 0,
     );
   }
 
@@ -222,34 +288,64 @@ function recordNoteVerdictFrame(msg) {
 
   counters.qualifying += 1;
 
-  if (msg.is_correct) {
-    noteFrameStreaks[noteIndex] = 0;
+  // pitch_severity ('in_tune' | 'out_of_tune' | 'wrong_note') is the primary signal; the
+  // is_correct boolean is kept on the message purely for backward compatibility (older
+  // recordings, anything else still reading only that field) and maps onto 'in_tune'.
+  const severity =
+    msg.pitch_severity ||
+    (msg.is_correct ? 'in_tune' : 'wrong_note');
+
+  if (severity === 'in_tune') {
+    noteFrameStreaks[noteIndex] = { outOfTune: 0, wrongNote: 0 };
     return;
   }
 
-  const streak = (noteFrameStreaks[noteIndex] || 0) + 1;
-  noteFrameStreaks[noteIndex] = streak;
-  counters.maxStreak = Math.max(counters.maxStreak, streak);
+  const prev =
+    noteFrameStreaks[noteIndex] || { outOfTune: 0, wrongNote: 0 };
 
-  if (streak < NOTE_VERDICT_CONSECUTIVE_WRONG) return;
+  // Both tiers count as "not in tune" for the amber streak; only 'wrong_note' frames
+  // count toward the (separate, stricter) red streak. An out-of-tune frame does not
+  // reset the red streak — it is a milder reading, not evidence the wrong-note streak
+  // was wrong — so a couple of readings that wobble between the two tiers still confirm
+  // whichever tier keeps recurring, rather than resetting each other to zero.
+  const streak = {
+    outOfTune: prev.outOfTune + 1,
+    wrongNote:
+      severity === 'wrong_note' ? prev.wrongNote + 1 : prev.wrongNote,
+  };
+
+  noteFrameStreaks[noteIndex] = streak;
+  counters.maxStreak = Math.max(counters.maxStreak, streak.wrongNote);
+
+  const qualifiesWrong =
+    streak.wrongNote >= NOTE_VERDICT_CONSECUTIVE_WRONG;
+
+  const qualifiesOutOfTune =
+    streak.outOfTune >= NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE;
+
+  if (!qualifiesWrong && !qualifiesOutOfTune) return;
+
+  const verdict = qualifiesWrong ? 'wrong' : 'out_of_tune';
 
   const { noteVerdicts, setNoteVerdict } =
     useMaistroStore.getState();
 
-  // Sticky wrong marking: once flagged, stays flagged for the rest
-  // of the session (e.g. through a repeat played correctly the
-  // second time). Since a note is never marked "correct," this
-  // check also means each note only ever triggers one store write
-  // and one paint per session.
-  if (noteVerdicts[noteIndex] === 'wrong') return;
+  const current = noteVerdicts[noteIndex];
 
-  setNoteVerdict(noteIndex, 'wrong');
+  // Sticky marking, worst tier wins: once a note is marked, it only ever moves toward
+  // 'wrong' (never back to 'out_of_tune', never cleared), and a note already 'wrong'
+  // never gets overwritten by a later 'out_of_tune' reading. Since a note is never
+  // marked "correct," this also means each note triggers at most one store write per
+  // tier transition (out_of_tune, then possibly wrong) rather than one per frame.
+  if (current === verdict || current === 'wrong') return;
+
+  setNoteVerdict(noteIndex, verdict);
 
   window.dispatchEvent(
     new CustomEvent('maistro:note-verdict', {
       detail: {
         noteIndex,
-        verdict: 'wrong',
+        verdict,
         // True end-to-end capture time, echoed straight back from
         // the backend (see main.py's pitch_update "captured_at_ms")
         // — the same value this component attached to the outgoing
@@ -1129,6 +1225,8 @@ export default function Controls() {
           targetScope || undefined,
       });
 
+    cancelQueuedUiUpdates();
+
     setSession(newSession);
 
     const ws =
@@ -1216,14 +1314,23 @@ export default function Controls() {
         msg.type ===
         'pitch_update'
       ) {
-        setLatestPitch(msg);
         recordNoteVerdictFrame(msg);
+
+        queueUiUpdate(
+          { pitch: msg },
+          setLatestPitch,
+          addMistake,
+        );
       }
 
       if (
         msg.type === 'mistake'
       ) {
-        addMistake(msg);
+        queueUiUpdate(
+          { mistake: msg },
+          setLatestPitch,
+          addMistake,
+        );
       }
 
       if (
@@ -1237,6 +1344,8 @@ export default function Controls() {
     };
 
     ws.onclose = () => {
+      cancelQueuedUiUpdates();
+
       setWsStatus(
         'disconnected',
       );

@@ -1,12 +1,29 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any, Optional
 
-from .settings import DB_PATH
+from .settings import DB_PATH, PITCH_TOLERANCE_CENTS, PITCH_WRONG_NOTE_CENTS
 from .utils import utc_now_iso
+
+# ---- Practice-result scoring --------------------------------------------------------------
+# The pitch detector produces ~40 readings per second. Counting every off-pitch reading as a
+# "mistake" makes the result screen report hundreds of mistakes for a handful of wrong notes,
+# an accuracy that is really "% of readings in tune", and a measure ranking driven by note
+# changes and long notes. In "note" mode (default) each NOTE gets one verdict instead:
+#   * only confident readings count (MAISTRO_STATS_MIN_CONFIDENCE, default 0.6);
+#   * a note needs at least MAISTRO_STATS_MIN_FRAMES such readings to be judged (default 4);
+#   * it is WRONG if at least MAISTRO_STATS_WRONG_SHARE of them are outside the pitch
+#     tolerance (default 0.5, i.e. the note was mostly off pitch, not just one stray reading).
+# Accuracy = correct notes / judged notes; mistakes = wrong notes; the measure ranking counts
+# wrong notes per measure. Set MAISTRO_STATS_MODE=frame for the old per-reading numbers.
+STATS_MODE = os.getenv("MAISTRO_STATS_MODE", "note").strip().lower()
+STATS_MIN_CONFIDENCE = float(os.getenv("MAISTRO_STATS_MIN_CONFIDENCE", "0.6"))
+STATS_MIN_FRAMES = int(os.getenv("MAISTRO_STATS_MIN_FRAMES", "4"))
+STATS_WRONG_SHARE = float(os.getenv("MAISTRO_STATS_WRONG_SHARE", "0.5"))
 
 
 class Database:
@@ -19,6 +36,9 @@ class Database:
         conn = sqlite3.connect(self.path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
+        # WAL + NORMAL: no fsync on every commit (a power cut can lose the last few readings but never
+        # corrupts the database). On an SD card this is the difference between ~1 ms and tens of ms per write.
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
@@ -714,6 +734,73 @@ class Database:
         return stats
 
     # ============================================================
+    # NOTE-LEVEL RESULTS
+    # ============================================================
+
+    def note_results(
+        self,
+        session_id: str,
+        note_index_filter: Optional[set[int]] = None,
+    ) -> dict[int, dict[str, Any]]:
+        """One verdict per note, from the pitch frames stored for the session (see the
+        STATS_* settings at the top of this file). Notes with too few confident readings
+        (skipped, or too quiet to trust) are simply not judged."""
+
+        if note_index_filter is not None and len(note_index_filter) == 0:
+            return {}
+
+        filter_clause = ""
+        filter_params: tuple[Any, ...] = ()
+
+        if note_index_filter is not None:
+            placeholders = ",".join("?" for _ in note_index_filter)
+            filter_clause = f" AND note_index IN ({placeholders})"
+            filter_params = tuple(note_index_filter)
+
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT note_index, cent_diff
+                FROM pitch_data
+                WHERE session_id=?
+                  AND note_index IS NOT NULL
+                  AND cent_diff IS NOT NULL
+                  AND confidence >= ?
+                  {filter_clause}
+                """,
+                (session_id, STATS_MIN_CONFIDENCE, *filter_params),
+            ).fetchall()
+
+        per_note: dict[int, list[float]] = {}
+
+        for row in rows:
+            per_note.setdefault(int(row["note_index"]), []).append(
+                abs(float(row["cent_diff"]))
+            )
+
+        results: dict[int, dict[str, Any]] = {}
+
+        for index, cents in per_note.items():
+            if len(cents) < STATS_MIN_FRAMES:
+                continue
+
+            # A note-level "mistake" means a genuinely WRONG note (see PITCH_WRONG_NOTE_CENTS),
+            # not merely out of tune -- that softer case is surfaced separately (amber on the
+            # score) but does not count against accuracy or drive the targeted-practice list.
+            wrong_frames = sum(
+                1 for c in cents if c > PITCH_WRONG_NOTE_CENTS
+            )
+
+            results[index] = {
+                "frames": len(cents),
+                "wrong_frames": wrong_frames,
+                "wrong": wrong_frames / len(cents) >= STATS_WRONG_SHARE,
+                "avg_abs_cents": sum(cents) / len(cents),
+            }
+
+        return results
+
+    # ============================================================
     # SESSION STATISTICS
     # ============================================================
 
@@ -784,6 +871,23 @@ class Database:
             if valid
             else 0.0
         )
+
+        if STATS_MODE != "frame":
+            note_results = self.note_results(
+                session_id,
+                note_index_filter,
+            )
+            # If no note had enough confident readings to judge (very quiet playing, or a
+            # register the detector is unsure about), keep the per-reading numbers computed
+            # above rather than reporting a misleading 0 %.
+            if note_results:
+                wrong_notes = sum(
+                    1 for r in note_results.values() if r["wrong"]
+                )
+                pitch_accuracy = (
+                    (len(note_results) - wrong_notes) / len(note_results)
+                )
+                mistakes_count = wrong_notes
 
         # Timing drift is currently reserved for
         # onset/timing detection.
@@ -896,6 +1000,39 @@ class Database:
         )
 
         note_to_measure = self._note_to_measure(sheet)
+
+        if STATS_MODE != "frame":
+            by_measure: dict[Any, dict[str, Any]] = {}
+
+            for index, result in self.note_results(session_id).items():
+                if not result["wrong"]:
+                    continue
+
+                measure = note_to_measure.get(index, None)
+                key = measure if measure is not None else "unknown"
+
+                item = by_measure.setdefault(
+                    key,
+                    {
+                        "measure": key,
+                        "mistakes": 0,
+                        "avg_abs_cents": 0.0,
+                        "notes": [],
+                    },
+                )
+
+                item["mistakes"] += 1
+                item["notes"].append(index)
+                item["avg_abs_cents"] = max(
+                    float(item["avg_abs_cents"]),
+                    float(result["avg_abs_cents"]),
+                )
+
+            return sorted(
+                by_measure.values(),
+                key=lambda item: (item["mistakes"], item["avg_abs_cents"]),
+                reverse=True,
+            )
 
         with self.connect() as conn:
             rows = conn.execute(

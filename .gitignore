@@ -15,3 +15,7 @@ backend/models/*.tflite
 backend/models/*.onnx
 backend/models/*.pkl
 .DS_Store
+
+laptop_omr/uploads/
+laptop_omr/preprocessed/
+laptop_omr/outputs/

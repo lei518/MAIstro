@@ -1,0 +1,422 @@
+--- a/backend/audio.py
++++ b/backend/audio.py
+@@ -10,20 +10,40 @@
+ from . import settings
+ 
+ 
++def _parse_device(device: Optional[str]):
++    """MAISTRO_AUDIO_DEVICE can be an index ("2") or a name substring ("voicehat")."""
++    if device is None:
++        return None
++    device = str(device).strip()
++    return int(device) if device.isdigit() else device
++
++
+ class AudioStreamer:
+     """Raspberry Pi hardware audio reader using sounddevice/ALSA.
+ 
++    The I2S microphone (SPH0645) is a stereo-slot device: the mic speaks in the left slot
++    (SEL low) or the right slot (SEL high) and the other slot is silent. The stream is
++    therefore opened with 2 channels when the device allows it, and the configured
++    channel (MAISTRO_AUDIO_CHANNEL) is used as the mono signal.
++
+     The callback is intentionally small: it only copies mono samples into a queue.
+     Pitch inference happens outside the callback so the audio driver is not blocked.
+     """
+ 
+-    def __init__(self, sample_rate: int = settings.AUDIO_SAMPLE_RATE, device: Optional[str] = settings.AUDIO_DEVICE):
++    def __init__(
++        self,
++        sample_rate: int = settings.AUDIO_SAMPLE_RATE,
++        device: Optional[str] = settings.AUDIO_DEVICE,
++        channel: int = settings.AUDIO_CHANNEL,
++    ):
+         self.sample_rate = int(sample_rate)
+         self.device = device
++        self.channel = int(channel)
+         self._q: queue.Queue[np.ndarray] = queue.Queue(maxsize=128)
+         self._stream = None
+         self._lock = threading.Lock()
+         self._running = False
++        self._opened_channels = 0
+ 
+     @property
+     def is_running(self) -> bool:
+@@ -37,11 +57,34 @@
+         return {
+             "sample_rate": self.sample_rate,
+             "device": self.device or "default",
++            "channel": self.channel,
++            "opened_channels": self._opened_channels,
+             "is_running": self.is_running,
+             "queue_size": self.queue_size,
+             "source": settings.AUDIO_SOURCE,
+         }
+ 
++    def _make_callback(self):
++        channel = self.channel
++
++        def callback(indata, frames, time_info, status):  # noqa: ANN001
++            # Do not print inside the callback (real-time thread); status is ignored on purpose.
++            arr = np.asarray(indata, dtype=np.float32)
++            if arr.ndim > 1:
++                mono = arr[:, min(channel, arr.shape[1] - 1)]
++            else:
++                mono = arr
++            try:
++                self._q.put_nowait(mono.copy())
++            except queue.Full:
++                try:
++                    self._q.get_nowait()
++                    self._q.put_nowait(mono.copy())
++                except queue.Empty:
++                    pass
++
++        return callback
++
+     def start(self) -> None:
+         with self._lock:
+             if self._running:
+@@ -51,32 +94,41 @@
+             except ImportError as exc:
+                 raise RuntimeError("sounddevice is not installed. Install backend requirements on the Pi.") from exc
+ 
+-            def callback(indata, frames, time_info, status):  # noqa: ANN001
+-                if status:
+-                    # Do not print inside callback. Status is intentionally ignored to avoid RT glitches.
+-                    pass
+-                mono = np.asarray(indata, dtype=np.float32)
+-                if mono.ndim > 1:
+-                    mono = mono[:, 0]
++            blocksize = max(256, int(self.sample_rate * settings.PITCH_FRAME_MS / 1000))
++            errors: list[str] = []
++            last_error: Exception | None = None
++            for n_channels in (2, 1):  # stereo I2S slot pair first, mono-only device second
+                 try:
+-                    self._q.put_nowait(mono.copy())
+-                except queue.Full:
+-                    try:
+-                        self._q.get_nowait()
+-                        self._q.put_nowait(mono.copy())
+-                    except queue.Empty:
+-                        pass
+-
+-            self._stream = sd.InputStream(
+-                samplerate=self.sample_rate,
+-                channels=1,
+-                dtype="float32",
+-                blocksize=max(256, int(self.sample_rate * settings.PITCH_FRAME_MS / 1000)),
+-                device=self.device,
+-                callback=callback,
+-            )
+-            self._stream.start()
+-            self._running = True
++                    stream = sd.InputStream(
++                        samplerate=self.sample_rate,
++                        channels=n_channels,
++                        dtype="float32",
++                        blocksize=blocksize,
++                        device=_parse_device(self.device),
++                        callback=self._make_callback(),
++                    )
++                    stream.start()
++                except Exception as exc:  # noqa: BLE001 - PortAudioError, ValueError for unknown device, ...
++                    last_error = exc
++                    errors.append(f"{n_channels} channel(s): {exc}")
++                    continue
++                self._stream = stream
++                self._opened_channels = n_channels
++                self._running = True
++                return
++            raise RuntimeError(
++                f"Could not open audio input device {self.device or 'default'!r} at "
++                f"{self.sample_rate} Hz ({'; '.join(errors)}). Run `python -m sounddevice` to list devices "
++                "and set MAISTRO_AUDIO_DEVICE."
++            ) from last_error
++
++    def flush(self) -> None:
++        """Discard queued audio (used between sessions while the stream stays open)."""
++        while True:
++            try:
++                self._q.get_nowait()
++            except queue.Empty:
++                break
+ 
+     def stop(self) -> None:
+         with self._lock:
+@@ -85,11 +137,7 @@
+                 self._stream.close()
+             self._stream = None
+             self._running = False
+-            while not self._q.empty():
+-                try:
+-                    self._q.get_nowait()
+-                except queue.Empty:
+-                    break
++        self.flush()
+ 
+     async def read_frame(self, timeout: float = 0.5) -> Optional[np.ndarray]:
+         loop = asyncio.get_running_loop()
+@@ -100,19 +148,35 @@
+ 
+ 
+ if __name__ == "__main__":
++    # Microphone + pitch self-test:   python -m backend.audio
++    # Play a steady note; it prints the detected note using the same window the backend uses.
+     import time
++
+     from .model import PitchEstimator
++    from .utils import frequency_to_note_name
+ 
+     streamer = AudioStreamer()
+     estimator = PitchEstimator()
+     streamer.start()
++    window = int(streamer.sample_rate * settings.PITCH_HARDWARE_WINDOW_MS / 1000)
++    rolling = np.zeros(0, dtype=np.float32)
++    print(f"Device: {streamer.device or 'default'}  channels opened: {streamer._opened_channels}  "
++          f"using channel {streamer.channel}  engine: {estimator.engine}")
+     print("Listening. Press Ctrl+C to stop.")
+     try:
+         while True:
+             frame = streamer._q.get()
+-            result = estimator.estimate(frame, streamer.sample_rate)
++            rolling = np.concatenate([rolling, frame])[-window:]
++            if rolling.size < window:
++                continue
++            ac = rolling - rolling.mean()
++            rms = float(np.sqrt(np.mean(ac ** 2)))
++            result = estimator.estimate(rolling, streamer.sample_rate)
+             if result:
+-                print(f"{result.frequency:8.2f} Hz  confidence={result.confidence:.2f}  engine={result.engine}")
++                print(f"rms={rms:.4f}  {result.frequency:8.2f} Hz  {frequency_to_note_name(result.frequency):>4}  "
++                      f"confidence={result.confidence:.2f}  engine={result.engine}")
++            else:
++                print(f"rms={rms:.4f}  (silence)")
+             time.sleep(0.025)
+     except KeyboardInterrupt:
+         pass
+--- a/backend/main.py
++++ b/backend/main.py
+@@ -58,6 +58,23 @@
+ db = Database()
+ pitch_estimator = PitchEstimator()
+ audio_streamer = AudioStreamer()
++
++
++@app.on_event("startup")
++def _open_hardware_microphone() -> None:
++    # Open the I2S microphone once, when the backend starts, and keep it open.
++    # Opening it inside the first practice session would put the capture
++    # device's start-up transient on the first notes.
++    if settings.AUDIO_SOURCE == "hardware" and settings.AUDIO_KEEP_OPEN:
++        try:
++            audio_streamer.start()
++        except Exception as exc:  # the WebSocket will retry and report it
++            print(f"[MAIstro] Could not open the microphone at startup: {exc}")
++
++
++@app.on_event("shutdown")
++def _close_hardware_microphone() -> None:
++    audio_streamer.stop()
+ omr = AudiverisOMR()
+ analyzer = MusicXMLAnalyzer()
+ 
+@@ -1250,7 +1267,24 @@
+ 
+         if settings.AUDIO_SOURCE == "hardware":
+ 
++            # No-op if the microphone is already open (it is opened once at
++            # startup, see _open_hardware_microphone). Drop anything captured
++            # before this session so old audio is never scored.
+             audio_streamer.start()
++            audio_streamer.flush()
++
++            # CREPE analyses a full 1024-sample frame at 16 kHz (64 ms) but the
++            # streamer delivers ~25 ms blocks. Score a rolling window of the most
++            # recent PITCH_HARDWARE_WINDOW_MS instead of each block on its own.
++            hw_window = int(
++                audio_streamer.sample_rate
++                * settings.PITCH_HARDWARE_WINDOW_MS
++                / 1000
++            )
++            hw_half_window_s = (
++                hw_window / audio_streamer.sample_rate / 2.0
++            ) + settings.PITCH_HARDWARE_LATENCY_MS / 1000.0
++            hw_rolling = np.zeros(0, dtype=np.float32)
+ 
+             while True:
+ 
+@@ -1272,17 +1306,40 @@
+ 
+                     continue
+ 
++                hw_rolling = np.concatenate(
++                    (hw_rolling, frame)
++                )[-hw_window:]
++
++                if hw_rolling.size < hw_window:
++                    continue
++
++                if settings.PITCH_MIN_RMS > 0.0:
++                    level = float(
++                        np.sqrt(
++                            np.mean(
++                                (hw_rolling - hw_rolling.mean()) ** 2
++                            )
++                        )
++                    )
++
++                    if level < settings.PITCH_MIN_RMS:
++                        continue
++
+                 result = pitch_estimator.estimate(
+-                    frame,
++                    hw_rolling,
+                     audio_streamer.sample_rate,
+                 )
+ 
+                 if result is None:
+                     continue
+ 
+-                raw_elapsed = (
++                # The pitch describes the CENTRE of the analysis window (plus any
++                # hand-tuned capture latency), not the moment the newest block arrived.
++                raw_elapsed = max(
++                    0.0,
+                     time.monotonic()
+                     - start_monotonic
++                    - hw_half_window_s,
+                 )
+ 
+                 elapsed = resolve_targeted_elapsed(
+@@ -1500,4 +1557,7 @@
+     finally:
+ 
+         if settings.AUDIO_SOURCE == "hardware":
+-            audio_streamer.stop()
+\ No newline at end of file
++            if settings.AUDIO_KEEP_OPEN:
++                audio_streamer.flush()
++            else:
++                audio_streamer.stop()
+\ No newline at end of file
+--- a/backend/model.py
++++ b/backend/model.py
+@@ -48,10 +48,14 @@
+     def _load_tflite(self) -> None:
+         try:
+             try:
+-                from tflite_runtime.interpreter import Interpreter
+-            except ImportError:  # desktop dev may have tensorflow instead
+-                from tensorflow.lite.python.interpreter import Interpreter  # type: ignore
+-            self.interpreter = Interpreter(model_path=str(self.model_path))
++                # LiteRT: the maintained successor of tflite-runtime (works with numpy 2)
++                from ai_edge_litert.interpreter import Interpreter
++            except ImportError:
++                try:
++                    from tflite_runtime.interpreter import Interpreter
++                except ImportError:  # desktop dev may have tensorflow instead
++                    from tensorflow.lite.python.interpreter import Interpreter  # type: ignore
++            self.interpreter = Interpreter(model_path=str(self.model_path), num_threads=2)
+             self.interpreter.allocate_tensors()
+             self.input_details = self.interpreter.get_input_details()
+             self.output_details = self.interpreter.get_output_details()
+--- a/backend/settings.py
++++ b/backend/settings.py
+@@ -36,6 +36,37 @@
+     os.getenv("MAISTRO_PITCH_ANALYSIS_WINDOW_MS", "45")
+ )
+ 
++# ---- Hardware (I2S microphone on the Pi) audio source --------------------
++# Analysis window for the hardware source. The default is one streamer block
++# (PITCH_FRAME_MS, 25 ms), i.e. the behaviour before this setting existed.
++# CREPE's native input is 64 ms, so a short window is zero padded. In synthetic tests
++# (clean harmonic tones, no real instrument) a 25 ms window gave the fewest false
++# mistakes on a played-through score, while 45-64 ms was steadier on held notes but
++# smeared note changes. Neither was clearly better, so judge it on real playing:
++#     MAISTRO_PITCH_HARDWARE_WINDOW_MS=45     (or 64)
++PITCH_HARDWARE_WINDOW_MS = int(
++    os.getenv("MAISTRO_PITCH_HARDWARE_WINDOW_MS", str(PITCH_FRAME_MS))
++)
++
++# Extra delay between the sound and the moment the backend sees it (ALSA buffer,
++# thread wake-up, inference). The window-centre correction is applied automatically;
++# this only adds a hand-tuned offset for the rest. 0 is a fine start.
++PITCH_HARDWARE_LATENCY_MS = float(os.getenv("MAISTRO_PITCH_HARDWARE_LATENCY_MS", "0"))
++
++# Which I2S slot carries the microphone: 0 = left (SEL pin to GND / unconnected),
++# 1 = right (SEL pin to 3.3 V). mic_test.py reports which channel is live.
++AUDIO_CHANNEL = int(os.getenv("MAISTRO_AUDIO_CHANNEL", "0"))
++
++# Keep the microphone stream open for the whole life of the backend. Opening the
++# I2S capture device can produce a startup thump/DC step, so it must not happen
++# in the middle of a practice session.
++AUDIO_KEEP_OPEN = os.getenv("MAISTRO_AUDIO_KEEP_OPEN", "1").strip().lower() in ("1", "true", "yes")
++
++# Optional silence gate for the hardware source (RMS of the analysis window,
++# full scale = 1.0). 0 disables it. Calibrate with mic_test.py: choose a value
++# between the room-noise level and the level of a quiet note.
++PITCH_MIN_RMS = float(os.getenv("MAISTRO_PITCH_MIN_RMS", "0"))
++
+ # Opt-in per-frame logging for verifying frontend/backend note-index
+ # alignment (frontend-supplied note_index vs. what the backend
+ # actually resolved, plus the frontend->backend arrival delay). Off
+--- a/backend/Dockerfile
++++ b/backend/Dockerfile
+@@ -19,6 +19,12 @@
+ COPY backend/requirements.txt /app/backend/requirements.txt
+ RUN pip install --no-cache-dir -r /app/backend/requirements.txt
+ 
++# TFLite runtime for the CREPE pitch model (needed only when backend/models/crepe.tflite exists).
++# ai-edge-litert is the maintained successor of tflite-runtime and works with numpy 2.
++RUN pip install --no-cache-dir ai-edge-litert \
++    || pip install --no-cache-dir tflite-runtime \
++    || echo "WARNING: no TFLite runtime installed; CREPE will not load"
++
+ COPY backend /app/backend
+ 
+ EXPOSE 8000
+--- a/frontend/Dockerfile
++++ b/frontend/Dockerfile
+@@ -3,6 +3,9 @@
+ COPY frontend/package.json ./package.json
+ RUN npm install
+ COPY frontend ./
++# Build-time switch: 'browser' (mic in the browser) or 'hardware' (I2S mic on the Pi).
++ARG VITE_AUDIO_SOURCE=browser
++ENV VITE_AUDIO_SOURCE=$VITE_AUDIO_SOURCE
+ RUN npm run build
+ 
+ FROM nginx:1.27-alpine
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -22,6 +22,8 @@
+     build:
+       context: .
+       dockerfile: frontend/Dockerfile
++      args:
++        VITE_AUDIO_SOURCE: ${VITE_AUDIO_SOURCE:-browser}
+     container_name: maistro-frontend
+     restart: unless-stopped
+     ports:
+--- a/.env.example
++++ b/.env.example
+@@ -17,3 +17,18 @@
+ 
+ # CORS
+ MAISTRO_CORS_ALLOW_ORIGINS=*
++
++# ---- Raspberry Pi I2S microphone (SPH0645) -------------------------------------------------
++# To use the hardware microphone set BOTH of these to "hardware", then rebuild:
++#     docker compose up -d --build
++# MAISTRO_AUDIO_SOURCE is read by the backend at run time; VITE_AUDIO_SOURCE is baked into the
++# frontend at BUILD time, so changing only one of them leaves the app in the wrong mode.
++VITE_AUDIO_SOURCE=browser
++# Device name substring or index from `python -m sounddevice` (e.g. voicehat). Empty = default device.
++MAISTRO_AUDIO_DEVICE=
++# 0 = left I2S slot (SEL pin to GND / unconnected), 1 = right slot (SEL to 3.3 V).
++MAISTRO_AUDIO_CHANNEL=0
++# Optional silence gate (RMS, full scale 1.0). 0 = off. Calibrate with mic_test.py.
++MAISTRO_PITCH_MIN_RMS=0
++# Hardware analysis window in ms (default = one 25 ms block). Try 45 or 64 on real playing.
++# MAISTRO_PITCH_HARDWARE_WINDOW_MS=45

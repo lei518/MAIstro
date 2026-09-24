@@ -48,10 +48,14 @@ class PitchEstimator:
     def _load_tflite(self) -> None:
         try:
             try:
-                from tflite_runtime.interpreter import Interpreter
-            except ImportError:  # desktop dev may have tensorflow instead
-                from tensorflow.lite.python.interpreter import Interpreter  # type: ignore
-            self.interpreter = Interpreter(model_path=str(self.model_path))
+                # LiteRT: the maintained successor of tflite-runtime (works with numpy 2)
+                from ai_edge_litert.interpreter import Interpreter
+            except ImportError:
+                try:
+                    from tflite_runtime.interpreter import Interpreter
+                except ImportError:  # desktop dev may have tensorflow instead
+                    from tensorflow.lite.python.interpreter import Interpreter  # type: ignore
+            self.interpreter = Interpreter(model_path=str(self.model_path), num_threads=2)
             self.interpreter.allocate_tensors()
             self.input_details = self.interpreter.get_input_details()
             self.output_details = self.interpreter.get_output_details()

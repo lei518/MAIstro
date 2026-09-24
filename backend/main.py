@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import struct
 import time
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -58,6 +62,23 @@ app.add_middleware(
 db = Database()
 pitch_estimator = PitchEstimator()
 audio_streamer = AudioStreamer()
+
+
+@app.on_event("startup")
+def _open_hardware_microphone() -> None:
+    # Open the I2S microphone once, when the backend starts, and keep it open.
+    # Opening it inside the first practice session would put the capture
+    # device's start-up transient on the first notes.
+    if settings.AUDIO_SOURCE == "hardware" and settings.AUDIO_KEEP_OPEN:
+        try:
+            audio_streamer.start()
+        except Exception as exc:  # the WebSocket will retry and report it
+            print(f"[MAIstro] Could not open the microphone at startup: {exc}")
+
+
+@app.on_event("shutdown")
+def _close_hardware_microphone() -> None:
+    audio_streamer.stop()
 omr = AudiverisOMR()
 analyzer = MusicXMLAnalyzer()
 
@@ -672,6 +693,8 @@ def end_session(
     session_id: str,
 ) -> EndSessionResponse:
 
+    flush_db_writes()
+
     session = db.get_session(session_id)
 
     if not session:
@@ -702,6 +725,8 @@ def end_session(
 def get_stats(
     session_id: str,
 ) -> StatsResponse:
+
+    flush_db_writes()
 
     session = db.get_session(session_id)
 
@@ -837,6 +862,7 @@ def _build_pitch_messages(
     confidence: float,
     note_index_override: int | None = _NOTE_INDEX_NOT_PROVIDED,
     captured_at_ms: float | None = None,
+    deferred_writes: list | None = None,
 ) -> list[dict]:
 
     tempo = int(
@@ -929,7 +955,15 @@ def _build_pitch_messages(
     # Save pitch frame
     # --------------------------------------------------------
 
-    db.insert_pitch_frame(
+    def _write(function, *arguments) -> None:
+        # Browser source: write now. Hardware source: queue it, the loop sends first.
+        if deferred_writes is None:
+            function(*arguments)
+        else:
+            deferred_writes.append(partial(function, *arguments))
+
+    _write(
+        db.insert_pitch_frame,
         session["session_id"],
         elapsed,
         frequency,
@@ -943,15 +977,28 @@ def _build_pitch_messages(
     # Determine correctness
     # --------------------------------------------------------
 
+    # Three tiers instead of a flat correct/wrong split (see PITCH_WRONG_NOTE_CENTS in
+    # settings.py): "in_tune" (no mark), "out_of_tune" (same note, amber -- a softer signal
+    # than a mistake), "wrong_note" (red -- a genuine mistake). is_correct is kept as a
+    # boolean alongside pitch_severity purely so anything still reading only that field
+    # (older frontend code, the STATS_MODE=frame per-reading numbers) keeps working exactly
+    # as before: it is true only for "in_tune", the same as it always was.
     is_correct = None
+    pitch_severity = None
     pitch_direction = None
 
     if cent_diff is not None:
 
-        is_correct = (
-            abs(cent_diff)
-            <= settings.PITCH_TOLERANCE_CENTS
-        )
+        abs_cents = abs(cent_diff)
+
+        if abs_cents <= settings.PITCH_TOLERANCE_CENTS:
+            pitch_severity = "in_tune"
+        elif abs_cents <= settings.PITCH_WRONG_NOTE_CENTS:
+            pitch_severity = "out_of_tune"
+        else:
+            pitch_severity = "wrong_note"
+
+        is_correct = pitch_severity == "in_tune"
 
         if not is_correct:
             pitch_direction = (
@@ -1002,6 +1049,7 @@ def _build_pitch_messages(
         "captured_at_ms": captured_at_ms,
 
         "engine": pitch_estimator.engine,
+        "pitch_severity": pitch_severity,
     }
 
     messages = [
@@ -1017,11 +1065,11 @@ def _build_pitch_messages(
         and cent_diff is not None
         and confidence
         >= settings.PITCH_CONFIDENCE_MIN
-        and abs(cent_diff)
-        > settings.PITCH_TOLERANCE_CENTS
+        and pitch_severity == "wrong_note"
     ):
 
-        db.insert_mistake(
+        _write(
+            db.insert_mistake,
             session["session_id"],
             int(note_index or 0),
             float(expected_freq),
@@ -1062,6 +1110,199 @@ def _build_pitch_messages(
         )
 
     return messages
+
+
+# Hardware source: database writes must not sit between the microphone and the screen. Every pitch
+# reading used to be committed to SQLite (and a mistake row added for wrong ones) BEFORE its message was
+# sent to the browser; on the Pi's SD card each commit can take tens of milliseconds, so feedback lagged.
+# The hardware loop now sends first and hands the writes to one background thread (kept in order).
+_db_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="maistro-db")
+
+
+def _run_db_writes(writes: list) -> None:
+    for write in writes:
+        try:
+            write()
+        except Exception as exc:  # noqa: BLE001 - never let a bad row stop later ones
+            print(f"[MAIstro] pitch write failed: {exc}")
+
+
+def flush_db_writes(timeout: float = 10.0) -> None:
+    """Wait until every queued pitch/mistake write has been committed (before reading statistics)."""
+    try:
+        _db_writer.submit(lambda: None).result(timeout=timeout)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# Hardware source only: timing tolerance (see TimingTolerantMatcher below). Read here rather than
+# in settings.py so this change is a single file; move these three lines there if you prefer.
+#   MAISTRO_HARDWARE_TIMING_TOLERANCE=0     go back to the strict clock-based lookup
+#   MAISTRO_TIMING_LATE_SECONDS=0.8         a note still counts for this long after it was due
+#   MAISTRO_TIMING_EARLY_SECONDS=0.35       ... and this long before it is due
+HARDWARE_TIMING_TOLERANCE = os.getenv("MAISTRO_HARDWARE_TIMING_TOLERANCE", "1").strip().lower() in ("1", "true", "yes")
+TIMING_LATE_SECONDS = float(os.getenv("MAISTRO_TIMING_LATE_SECONDS", "0.8"))
+TIMING_EARLY_SECONDS = float(os.getenv("MAISTRO_TIMING_EARLY_SECONDS", "0.35"))
+
+
+class TimingTolerantMatcher:
+    """Hardware audio source: judge a frame against the note the player is plausibly on.
+
+    The strict clock says "second 6.0 = note 7". A real player is rarely exactly on the
+    grid: a beginner is often a fraction of a second late, so their CORRECT note gets
+    compared with the NEXT note on the clock and is painted red (and marks are sticky).
+
+    1. MATCHING. Every sounding note whose time window is close to "now" is a candidate: it
+       is close if it is sounding now, ended less than TIMING_LATE_SECONDS ago, or starts
+       within TIMING_EARLY_SECONDS. If the heard pitch matches a candidate the frame is
+       judged against that note (nearest in time wins, so repeated notes stay sensible).
+
+    2. BLAMING A WRONG NOTE. A pitch that matches no candidate is a wrong note, and the red
+       mark must land on the note the player is ON, not on whatever the clock says:
+         * a wrong sound that keeps going (same pitch, no real gap) stays blamed on the note
+           it started on, so a wrong note held past the clock does not also paint the next,
+           correctly played note red;
+         * a new wrong sound is blamed on the note after the last note the player got right
+           (when that is close to the clock), otherwise on the clock's note.
+    Rests and the end of the piece behave like the clock-based lookup (nothing to compare).
+    """
+
+    WRONG_GAP_SECONDS = 0.15      # a longer silence ends a wrong sound
+    WRONG_SAME_PITCH_CENTS = 60.0  # frames this close in pitch are the same sound
+    WRONG_MIN_FRAMES = 4           # a wrong sound this long counts as a played note
+    MAX_NOTES_BEHIND = 2           # how far behind the clock the player may be blamed
+    MAX_NOTES_AHEAD = 1
+
+    def __init__(self, notes: list[dict], instrument: str, tempo: int) -> None:
+        # A note played out of tune (but not wrong) must still be recognised as THAT note for
+        # timing/attribution -- otherwise every slightly-flat note would look like "no note
+        # matches" and get blamed as a wrong note. Use the wider boundary here; the finer
+        # in-tune/out-of-tune split happens afterwards in _build_pitch_messages, once the
+        # note has already been decided.
+        self.tolerance = float(settings.PITCH_WRONG_NOTE_CENTS)
+        self.late = float(TIMING_LATE_SECONDS)
+        self.early = float(TIMING_EARLY_SECONDS)
+        spq = 60.0 / max(int(tempo or 120), 1)
+
+        self.ids: list[int] = []       # note-list index of every sounding note, in order
+        self.starts: list[float] = []  # start time (s)
+        self.stops: list[float] = []   # end time (s)
+        self.freqs: list[float] = []   # expected concert frequency
+        self.rests: list[tuple[float, float]] = []
+        end = 0.0
+
+        for i, note in enumerate(notes):
+            start = float(note.get("start_quarter", 0.0)) * spq
+            stop = start + float(note.get("duration_quarter", 0.0)) * spq
+            end = max(end, stop)
+            if note.get("is_rest"):
+                self.rests.append((start, stop))
+                continue
+            freq = transpose_frequency(note.get("frequency"), instrument)
+            if not freq:
+                continue
+            self.ids.append(i)
+            self.starts.append(start)
+            self.stops.append(stop)
+            self.freqs.append(freq)
+
+        self.end = end
+
+        self._last_pos: int | None = None      # last note the player got right (or played wrong)
+        self._wrong_pos: int | None = None     # note the current wrong sound is blamed on
+        self._wrong_pitch = 0.0
+        self._wrong_time = 0.0
+        self._wrong_frames = 0
+
+    def _distance(self, pos: int, elapsed: float) -> float | None:
+        """Seconds outside the note's own window, or None if it is too far away to count."""
+        if elapsed < self.starts[pos]:
+            gap = self.starts[pos] - elapsed
+            return gap if gap <= self.early else None
+        if elapsed >= self.stops[pos]:
+            gap = elapsed - self.stops[pos]
+            return gap if gap <= self.late else None
+        return 0.0
+
+    def _end_wrong_sound(self) -> None:
+        if self._wrong_pos is not None and self._wrong_frames >= self.WRONG_MIN_FRAMES:
+            self._last_pos = max(
+                self._wrong_pos,
+                -1 if self._last_pos is None else self._last_pos,
+            )
+        self._wrong_pos = None
+        self._wrong_frames = 0
+
+    def _continues_wrong_sound(self, elapsed: float, frequency: float) -> bool:
+        return (
+            self._wrong_pos is not None
+            and elapsed - self._wrong_time <= self.WRONG_GAP_SECONDS
+            and abs(cents_difference(frequency, self._wrong_pitch)) <= self.WRONG_SAME_PITCH_CENTS
+            and elapsed <= self.stops[self._wrong_pos] + self.late
+        )
+
+    def _player_pos(self, clock: int) -> int:
+        # Only advance past the last confirmed note when the CLOCK has genuinely moved past it
+        # (clock > _last_pos): the player is late, they have started the next note but the
+        # backend has not matched it yet. If clock == _last_pos, elapsed is still inside the
+        # last confirmed note's own time window (a breath, a squeak, an embouchure wobble near
+        # the end of the note) -- that must stay blamed on the CURRENT note, not jump ahead to
+        # one the player has not reached yet.
+        if self._last_pos is not None and clock > self._last_pos:
+            following = self._last_pos + 1
+            if (
+                following < len(self.ids)
+                and clock - self.MAX_NOTES_BEHIND <= following <= clock + self.MAX_NOTES_AHEAD
+            ):
+                return following
+        return clock
+
+    def note_index_for(self, elapsed: float, frequency: float) -> int | None:
+        """Note-list index to judge this frame against, or None when there is nothing to compare."""
+        if not self.ids or elapsed >= self.end:
+            return None
+
+        if any(start <= elapsed < stop for start, stop in self.rests):
+            return None
+
+        clock = max(0, bisect_right(self.starts, elapsed) - 1)
+        matches: dict[int, float] = {}
+
+        for pos in range(max(0, clock - 4), min(len(self.ids), clock + 4)):
+            distance = self._distance(pos, elapsed)
+            if distance is None:
+                continue
+            if abs(cents_difference(frequency, self.freqs[pos])) > self.tolerance:
+                continue
+            matches[pos] = distance
+
+        best = None
+
+        if matches:
+            # Several notes can match when neighbouring notes share a pitch (do-do). A late
+            # player is still on the EARLIER one, so stay with the note the player is
+            # already on, then the next one, and only then fall back to the nearest in time.
+            if self._last_pos is not None and self._last_pos in matches:
+                best = self._last_pos
+            elif self._last_pos is not None and self._last_pos + 1 in matches:
+                best = self._last_pos + 1
+            else:
+                best = min(matches, key=matches.get)
+
+        if best is not None:
+            self._end_wrong_sound()
+            self._last_pos = best
+            return self.ids[best]
+
+        # The pitch matches no note that is due: a wrong note. Blame the note the player is on.
+        if not self._continues_wrong_sound(elapsed, frequency):
+            self._end_wrong_sound()
+            self._wrong_pos = self._player_pos(clock)
+
+        self._wrong_pitch = frequency
+        self._wrong_time = elapsed
+        self._wrong_frames += 1
+        return self.ids[self._wrong_pos]
 
 
 def _log_pitch_alignment(
@@ -1250,7 +1491,34 @@ async def practice_ws(
 
         if settings.AUDIO_SOURCE == "hardware":
 
+            # No-op if the microphone is already open (it is opened once at
+            # startup, see _open_hardware_microphone). Drop anything captured
+            # before this session so old audio is never scored.
             audio_streamer.start()
+            audio_streamer.flush()
+
+            # CREPE analyses a full 1024-sample frame at 16 kHz (64 ms) but the
+            # streamer delivers ~25 ms blocks. Score a rolling window of the most
+            # recent PITCH_HARDWARE_WINDOW_MS instead of each block on its own.
+            hw_window = int(
+                audio_streamer.sample_rate
+                * settings.PITCH_HARDWARE_WINDOW_MS
+                / 1000
+            )
+            hw_half_window_s = (
+                hw_window / audio_streamer.sample_rate / 2.0
+            ) + settings.PITCH_HARDWARE_LATENCY_MS / 1000.0
+            hw_rolling = np.zeros(0, dtype=np.float32)
+
+            matcher = (
+                TimingTolerantMatcher(
+                    notes,
+                    normalize_instrument(session.get("instrument")),
+                    int(session.get("tempo") or 120),
+                )
+                if HARDWARE_TIMING_TOLERANCE
+                else None
+            )
 
             while True:
 
@@ -1272,17 +1540,43 @@ async def practice_ws(
 
                     continue
 
+                # If processing (pitch estimate, SQLite writes, WebSocket send) ever
+                # falls behind the microphone, fold the backlog into the window and
+                # analyse only the newest audio, so feedback never lags by seconds.
+                hw_rolling = np.concatenate(
+                    (hw_rolling, frame, *audio_streamer.drain())
+                )[-hw_window:]
+
+                if hw_rolling.size < hw_window:
+                    continue
+
+                if settings.PITCH_MIN_RMS > 0.0:
+                    level = float(
+                        np.sqrt(
+                            np.mean(
+                                (hw_rolling - hw_rolling.mean()) ** 2
+                            )
+                        )
+                    )
+
+                    if level < settings.PITCH_MIN_RMS:
+                        continue
+
                 result = pitch_estimator.estimate(
-                    frame,
+                    hw_rolling,
                     audio_streamer.sample_rate,
                 )
 
                 if result is None:
                     continue
 
-                raw_elapsed = (
+                # The pitch describes the CENTRE of the analysis window (plus any
+                # hand-tuned capture latency), not the moment the newest block arrived.
+                raw_elapsed = max(
+                    0.0,
                     time.monotonic()
                     - start_monotonic
+                    - hw_half_window_s,
                 )
 
                 elapsed = resolve_targeted_elapsed(
@@ -1290,16 +1584,33 @@ async def practice_ws(
                     raw_elapsed,
                 )
 
+                deferred_writes: list = []
+
                 messages = _build_pitch_messages(
                     session,
                     notes,
                     elapsed,
                     result.frequency,
                     result.confidence,
+                    deferred_writes=deferred_writes,
+                    **(
+                        {
+                            "note_index_override": matcher.note_index_for(
+                                elapsed,
+                                result.frequency,
+                            )
+                        }
+                        if matcher is not None
+                        else {}
+                    ),
                 )
 
                 for msg in messages:
                     await websocket.send_json(msg)
+
+                # Feedback is already on its way; commit to SQLite in the background.
+                if deferred_writes:
+                    _db_writer.submit(_run_db_writes, deferred_writes)
 
         # ====================================================
         # BROWSER AUDIO SOURCE
@@ -1500,4 +1811,7 @@ async def practice_ws(
     finally:
 
         if settings.AUDIO_SOURCE == "hardware":
-            audio_streamer.stop()
+            if settings.AUDIO_KEEP_OPEN:
+                audio_streamer.flush()
+            else:
+                audio_streamer.stop()

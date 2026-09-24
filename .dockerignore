@@ -1,0 +1,11 @@
+# Keep the Docker build context small and stop laptop-built files (Windows node_modules,
+# .venv, git history, local databases) from being copied into the Linux/ARM images.
+.git
+.venv
+venv
+**/.venv
+**/node_modules
+**/dist
+**/__pycache__
+laptop_omr
+backend/data
