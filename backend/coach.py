@@ -17,6 +17,7 @@ Successful AI plans are cached in SQLite so reopening a result does not call the
 import asyncio
 import json
 import logging
+import re
 from typing import Any, Optional
 
 import httpx
@@ -25,7 +26,7 @@ from mcp.client.streamable_http import streamablehttp_client
 
 from . import settings
 from .db import decode_notes_json
-from .practice_rules import MAX_TEMPO, MIN_TEMPO, rule_based_plan, scoped_session_stats
+from .practice_rules import MAX_TEMPO, MIN_TEMPO, progress_facts, rule_based_plan, scoped_session_stats
 from .utils import utc_now_iso
 
 log = logging.getLogger("maistro.coach")
@@ -54,23 +55,32 @@ PLAN_SCHEMA = {
 }
 
 SYSTEM_PROMPT = """You are MAIstro's practice coach for an instrumental musician.
-You receive data about ONE practice session from MAIstro's MCP tools, and you may call the tools
-to get more (for example compare_sessions with earlier sessions of the same piece to judge progress,
-or get_difficult_measures to see how far off pitch each measure was).
+You receive data about ONE practice session from MAIstro's tools, and you may call the tools
+to get more (for example compare_sessions with earlier sessions of the same piece, or
+get_difficult_measures to see which written notes are in each difficult measure).
+
+What MAIstro is (describe only these features, never invent others):
+- It shows the sheet music and marks each wrong note in red on the score while you play.
+- It has a metronome (40 to 200 BPM) and can play a sample playback of the piece.
+- After a session it shows accuracy and the most incorrect measures, and offers Targeted
+  Practice of chosen measures or a range of measures.
+- It does NOT give audio feedback, record the musician, or judge tone, rhythm or dynamics.
 
 How to read the data:
-- pitch_accuracy is a fraction: 0.82 means 82%. It equals notes_correct / notes_total, so
-  skipped (missed) notes lower accuracy just like wrong notes.
-- A mistake means the played pitch was more than 50 cents from the expected note
-  (100 cents = one semitone). avg_abs_cents shows how far off a measure was on average.
-- target_scope null means the whole piece was practiced; otherwise only the listed measures count.
-- tempo is in BPM. Suggested tempos must be between 40 and 200.
+- pitch_accuracy_percent counts skipped (missed) notes as errors, just like wrong notes.
+- A mistake means the played pitch was more than 50 cents from the written note
+  (100 cents = one semitone). cents_off above about 1200 (an octave) usually means the
+  microphone heard noise or the note was played in the wrong octave.
+- practice_type tells you whether the whole piece or only selected measures were practiced.
 
 Rules:
-- Use ONLY numbers and measures that appear in the tool results. Never invent data.
+- Refer to music only by measure numbers and written note names (like F5). Never mention
+  internal numbers such as note indices or session IDs.
+- Say the musician improved or declined ONLY using the "Facts computed by MAIstro" block,
+  and quote both percentages. If there is no previous session, do not talk about progress.
+- Round every percentage to a whole number. Use only numbers that appear in the data.
 - Choose 1 to 3 focus measures from the difficult measures.
-- Write for a musician, in plain, encouraging language. No technical terms like "MCP" or "JSON".
-- Be concrete: say which measures, at what tempo, and how to practice them."""
+- Plain, encouraging language for a musician. Be concrete: which measures, what tempo, how."""
 
 FINAL_INSTRUCTION = """Now write the practice plan. Respond with JSON only, with these fields:
 summary: 2 to 3 sentences about how the session went (and progress, if earlier sessions exist).
@@ -182,7 +192,9 @@ def _parse_arguments(raw) -> dict[str, Any]:
     return {}
 
 
-async def _run_llm(session_id: str, sheet_id: Optional[str], tools_used: list[str]) -> dict[str, Any]:
+async def _run_llm(
+    session_id: str, sheet_id: Optional[str], facts: dict[str, Any], tools_used: list[str]
+) -> dict[str, Any]:
     async with streamablehttp_client(settings.MCP_URL) as (read, write, _):
         async with ClientSession(read, write) as mcp:
             await mcp.initialize()
@@ -207,6 +219,8 @@ async def _run_llm(session_id: str, sheet_id: Optional[str], tools_used: list[st
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": (
                     f"The musician just finished practice session {session_id}.\n\n"
+                    f"Facts computed by MAIstro (trust these over anything else):\n"
+                    f"{json.dumps(facts, indent=2)}\n\n"
                     f"get_session_summary result:\n{summary_text}\n\n"
                     f"Recent sessions of the same piece (list_practice_sessions):\n{history_text}\n\n"
                     "Call more tools if you need them, then say when you are ready."
@@ -258,9 +272,24 @@ def _total_measures(db, sheet_id: Optional[str]) -> int:
     return max(measures, default=0)
 
 
+_INVALID_STEP = re.compile(
+    r"audio feedback|record(ing)? yourself|recording of|\bnotes? (index|#)?\s*\d{2,}\b|session id",
+    re.IGNORECASE,
+)
+_LONG_PERCENT = re.compile(r"(\d+)\.\d+\s*%")
+
+
+def _tidy(text: str) -> str:
+    """Trim and round any percentage the model wrote with decimals (91.67% -> 92%)."""
+    text = text.strip()
+    return _LONG_PERCENT.sub(lambda m: f"{round(float(m.group(0)[:-1].strip()))}%", text)
+
+
 def _validate(plan: dict[str, Any], stats: dict[str, Any], total_measures: int) -> Optional[dict[str, Any]]:
-    summary = str(plan.get("summary") or "").strip()
-    steps = [str(s).strip() for s in (plan.get("steps") or []) if str(s).strip()]
+    summary = _tidy(str(plan.get("summary") or ""))
+    steps = [_tidy(str(s)) for s in (plan.get("steps") or []) if str(s).strip()]
+    # Drop steps that describe features MAIstro does not have or cite internal numbers.
+    steps = [s for s in steps if not _INVALID_STEP.search(s)]
     if not summary or not steps:
         return None
 
@@ -347,7 +376,7 @@ async def _generate(db, session_id: str) -> Optional[dict[str, Any]]:
 
     try:
         raw = await asyncio.wait_for(
-            _run_llm(session_id, stats.get("sheet_id"), tools_used),
+            _run_llm(session_id, stats.get("sheet_id"), progress_facts(db, session_id, stats), tools_used),
             timeout=settings.COACH_TIMEOUT_SECONDS,
         )
         plan = _validate(raw, stats, _total_measures(db, stats.get("sheet_id")))

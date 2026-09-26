@@ -21,16 +21,20 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from .db import Database, decode_notes_json
-from .practice_rules import rule_based_plan, scoped_session_stats
+from .practice_rules import (
+    readable_difficult_measures,
+    readable_session,
+    rule_based_plan,
+    scoped_session_stats,
+)
 
 mcp = FastMCP(
     "MAIstro",
     instructions=(
         "Read-only access to a musician's MAIstro practice data. Call "
         "list_practice_sessions or list_sheets first to find IDs, then use the "
-        "other tools for details. Accuracy values are fractions (0.82 = 82%): "
-        "pitch_accuracy = notes_correct / notes_total, so skipped (missed) notes "
-        "count against accuracy just like wrong notes. "
+        "other tools for details. pitch_accuracy_percent = notes_correct / notes_total, "
+        "so skipped (missed) notes count against accuracy just like wrong notes. "
         "A pitch mistake means the played note was more than 50 cents from the "
         "expected note. Difficulty labels come from a rule-based classifier."
     ),
@@ -58,7 +62,11 @@ def list_practice_sessions(sheet_id: str | None = None, limit: int = 20) -> list
     rows = db.get_practice_history()
     if sheet_id:
         rows = [r for r in rows if r.get("sheet_id") == sheet_id]
-    return rows[: max(1, min(limit, 200))]
+    rows = rows[: max(1, min(limit, 200))]
+    for row in rows:
+        row["pitch_accuracy_percent"] = int(round((row.get("pitch_accuracy") or 0) * 100))
+        row.pop("pitch_accuracy", None)
+    return rows
 
 
 # ------------------------------------------------------------------ details
@@ -85,27 +93,30 @@ def get_sheet_metadata(sheet_id: str, include_notes: bool = False) -> dict[str, 
 
 @mcp.tool()
 def get_session_summary(session_id: str) -> dict[str, Any]:
-    """Return one session's statistics, scoped exactly like MAIstro's Practice Result screen.
+    """Return one session's results, scoped exactly like MAIstro's Practice Result screen.
 
-    Includes pitch accuracy, mistakes, notes total/missed/attempted/correct, tempo,
-    instrument, the Targeted Practice scope (null = full piece), the difficult measures,
-    and the most recent mistakes.
+    Includes pitch_accuracy_percent, mistakes, notes total/missed/attempted/correct, tempo,
+    instrument, the Targeted Practice scope (null = full piece), the difficult measures
+    (with the written note names in each), and recent mistakes (measure, written note,
+    cents off, sharp or flat).
     """
     stats = scoped_session_stats(db, session_id)
     if stats is None:
         return {"error": "session_not_found", "session_id": session_id}
-    stats["recent_mistakes"] = db.get_recent_mistakes(session_id, limit=15)
-    return stats
+    return readable_session(db, stats, db.get_recent_mistakes(session_id, limit=12))
 
 
 @mcp.tool()
 def get_difficult_measures(session_id: str) -> list[dict[str, Any]]:
     """Return measures ranked by number of pitch mistakes in one session.
 
-    Each item has measure, mistakes, avg_abs_cents (how far off pitch, on average) and notes.
+    Each item has measure, mistakes, avg_cents_off (how far off pitch on average; 100 cents =
+    one semitone) and notes_in_measure (written note names as printed on the score).
     """
     stats = scoped_session_stats(db, session_id)
-    return stats["difficult_measures"] if stats else []
+    if stats is None:
+        return []
+    return readable_difficult_measures(db, stats.get("sheet_id"), stats["difficult_measures"])
 
 
 @mcp.tool()
@@ -121,7 +132,7 @@ def compare_sessions(session_ids: list[str]) -> list[dict[str, Any]]:
             "session_id": sid,
             "started_at": stats.get("started_at"),
             "tempo": stats.get("tempo"),
-            "pitch_accuracy": stats.get("pitch_accuracy"),
+            "pitch_accuracy_percent": int(round((stats.get("pitch_accuracy") or 0) * 100)),
             "mistakes_count": stats.get("mistakes_count"),
             "notes_missed": stats.get("notes_missed"),
             "target_scope": stats.get("target_scope"),

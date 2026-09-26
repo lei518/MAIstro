@@ -90,3 +90,88 @@ def rule_based_plan(stats: dict[str, Any]) -> dict[str, Any]:
         "steps": steps[:5],
         "encouragement": "Keep practicing in short, focused sessions.",
     }
+
+
+# ------------------------------------------------------------------ readable views for AI
+# The database stores note *indices* and raw frequencies. A language model shown those
+# repeats them to the musician ("focus on note 58"), which means nothing on the score.
+# These helpers convert them into what a musician sees: measure numbers, written note
+# names (as printed on the sheet), and whole-number cents.
+
+def _sheet_notes(db, sheet_id: Optional[str]) -> dict[int, dict[str, Any]]:
+    from .db import decode_notes_json
+    if not sheet_id:
+        return {}
+    return {int(n["index"]): n for n in decode_notes_json(db.get_sheet(sheet_id))}
+
+
+def readable_difficult_measures(db, sheet_id: Optional[str], difficult: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    notes = _sheet_notes(db, sheet_id)
+    out = []
+    for item in difficult:
+        names = [notes[i]["name"] for i in item.get("notes") or [] if i in notes and not notes[i].get("is_rest")]
+        out.append({
+            "measure": item["measure"],
+            "mistakes": item["mistakes"],
+            "avg_cents_off": int(round(item.get("avg_abs_cents") or 0)),
+            "notes_in_measure": names,
+        })
+    return out
+
+
+def readable_mistakes(db, sheet_id: Optional[str], mistakes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    notes = _sheet_notes(db, sheet_id)
+    out = []
+    for m in mistakes:
+        note = notes.get(m.get("note_index"))
+        cents = m.get("cent_diff")
+        out.append({
+            "measure": note.get("measure") if note else None,
+            "written_note": note.get("name") if note else None,
+            "cents_off": int(round(cents)) if cents is not None else None,
+            "direction": ("sharp" if cents > 0 else "flat") if cents else None,
+        })
+    return out
+
+
+def readable_session(db, stats: dict[str, Any], mistakes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Session stats as a musician would describe them (used by the MCP tools)."""
+    sheet_id = stats.get("sheet_id")
+    view = {k: v for k, v in stats.items() if k not in ("difficult_measures", "pitch_frames_count")}
+    view["pitch_accuracy_percent"] = int(round((view.pop("pitch_accuracy", None) or 0) * 100))
+    view["difficult_measures"] = readable_difficult_measures(db, sheet_id, stats.get("difficult_measures") or [])
+    view["recent_mistakes"] = readable_mistakes(db, sheet_id, mistakes)
+    return view
+
+
+def progress_facts(db, session_id: str, stats: dict[str, Any]) -> dict[str, Any]:
+    """Facts computed by MAIstro (not the model): this session vs the previous comparable
+    session of the same piece. A Targeted Practice session is only compared with another
+    Targeted Practice session, and a full-piece session with a full-piece one, because
+    their accuracies are measured over different sets of notes."""
+    current = int(round((stats.get("pitch_accuracy") or 0) * 100))
+    targeted = stats.get("target_scope") is not None
+    facts: dict[str, Any] = {
+        "accuracy_percent": current,
+        "tempo_bpm": stats.get("tempo"),
+        "missed_notes": stats.get("notes_missed"),
+        "practice_type": "targeted practice of selected measures" if targeted else "full piece",
+    }
+    earlier = [
+        h for h in db.get_practice_history()
+        if h.get("sheet_id") == stats.get("sheet_id") and h.get("session_id") != session_id
+        and (h.get("started_at") or "") < (stats.get("started_at") or "~")
+    ]
+    comparable = []
+    for h in earlier:  # newest first
+        other = db.get_session(h["session_id"]) or {}
+        if (db.get_target_scope(other) is not None) == targeted:
+            comparable.append(h)
+    facts["earlier_comparable_sessions"] = len(comparable)
+    if comparable:
+        previous = comparable[0]
+        prev_pct = int(round((previous.get("pitch_accuracy") or 0) * 100))
+        facts["previous_session_accuracy_percent"] = prev_pct
+        facts["previous_session_tempo_bpm"] = previous.get("tempo")
+        facts["change_in_accuracy_points"] = current - prev_pct
+    return facts
