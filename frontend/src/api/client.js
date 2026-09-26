@@ -163,3 +163,17 @@ export async function getHealth() {
   const { data } = await api.get('/health');
   return data;
 }
+
+/**
+ * AI Practice Coach plan for a finished session. The backend builds it by
+ * letting the local AI model read the session through MAIstro's MCP server,
+ * and falls back to the rule-based plan if the model is unavailable, so this
+ * always resolves with a plan for an existing session. Pass refresh=true to
+ * ask for a new plan instead of the saved one.
+ */
+export async function getPracticeCoach(sessionId, refresh = false) {
+  const { data } = await api.get(`/session/${sessionId}/coach`, {
+    params: refresh ? { refresh: true } : undefined,
+  });
+  return data;
+}

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { getPracticeCoach } from '../api/client.js';
 import { useMaistroStore } from '../store.js';
 import { pct } from '../utils/pitchDisplay.js';
 
@@ -17,6 +18,124 @@ function rangeToMeasures(start, end) {
   return Array.from(
     { length: end - start + 1 },
     (_, index) => start + index,
+  );
+}
+
+// Plain-language names for the MCP tools the coach read, shown under an AI plan.
+const COACH_SOURCES = {
+  get_session_summary: 'this session',
+  list_practice_sessions: 'your recent sessions',
+  get_difficult_measures: 'measure-by-measure mistakes',
+  compare_sessions: 'a comparison with earlier sessions',
+  get_sheet_metadata: 'details of the piece',
+};
+
+function describeSources(tools) {
+  const names = [...new Set((tools || []).map((t) => COACH_SOURCES[t]).filter(Boolean))];
+  if (names.length <= 1) return names[0] || 'your practice data';
+  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+}
+
+/**
+ * AI Practice Coach (see backend/coach.py). After the session, the backend lets a
+ * local AI model read the session through MAIstro's MCP server and write a practice
+ * plan. The rule-based results above are never replaced; if the AI is unavailable
+ * the backend returns MAIstro's standard rule-based plan instead.
+ */
+function PracticeCoachCard({ state, plan, onRetry, onPractice, onPreview }) {
+  const focus = plan?.focus_measures || [];
+  const canRetry =
+    plan?.source === 'rules' && (plan?.note || '').startsWith('AI coach unavailable');
+
+  return (
+    <section
+      aria-live="polite"
+      aria-busy={state === 'loading'}
+      className="mb-5 rounded-xl border border-indigo-400/25 bg-indigo-500/[0.06] p-4"
+    >
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+          Practice Coach
+        </h4>
+        {state === 'done' && plan && (
+          <span className="text-[11px] text-indigo-200/70">
+            {plan.source === 'ai' ? 'AI plan' : 'Standard plan'}
+          </span>
+        )}
+      </div>
+
+      {state === 'loading' && (
+        <p className="text-sm text-slate-300 motion-safe:animate-pulse">
+          Reading your session and writing a practice plan…
+        </p>
+      )}
+
+      {state === 'error' && (
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-sm text-slate-300">
+            The practice plan could not be loaded. Check that the MAIstro backend is running.
+          </p>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="shrink-0 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
+          >
+            Try again
+          </button>
+        </div>
+      )}
+
+      {state === 'done' && plan && (
+        <>
+          <p className="text-sm leading-relaxed text-slate-200">{plan.summary}</p>
+
+          {plan.steps?.length > 0 && (
+            <ol className="mt-3 list-decimal space-y-1.5 pl-5 text-sm leading-relaxed text-slate-300 marker:text-indigo-300">
+              {plan.steps.map((step, index) => (
+                <li key={index}>{step}</li>
+              ))}
+            </ol>
+          )}
+
+          <p className="mt-3 text-xs text-slate-400">
+            Suggested tempo for these measures:{' '}
+            <span className="font-semibold text-white">{plan.suggested_tempo} BPM</span>
+          </p>
+
+          {plan.encouragement && (
+            <p className="mt-2 text-sm text-indigo-100/90">{plan.encouragement}</p>
+          )}
+
+          {focus.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onPractice(focus)}
+              onMouseEnter={() => onPreview(focus)}
+              onFocus={() => onPreview(focus)}
+              className="mt-3 w-full rounded-lg border border-indigo-400/40 px-3.5 py-2 text-left text-sm font-medium text-indigo-100 transition hover:bg-indigo-500/15 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300"
+            >
+              Practice {focus.length === 1 ? 'measure' : 'measures'} {focus.join(', ')}
+            </button>
+          )}
+
+          <p className="mt-3 text-[11px] leading-snug text-slate-500" title={plan.note || undefined}>
+            {plan.source === 'ai'
+              ? `Written by a local AI model (${plan.model}) from ${describeSources(plan.tools_used)}.`
+              : "The AI coach is offline, so this is MAIstro's standard rule-based plan."}
+          </p>
+
+          {canRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="mt-2 text-xs font-medium text-indigo-300 underline-offset-2 hover:text-indigo-200 hover:underline"
+            >
+              Ask the AI coach again
+            </button>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 
@@ -47,6 +166,41 @@ export default function PracticeResultModal({
   const [selectedMeasures, setSelectedMeasures] = useState([]);
   const [rangeStart, setRangeStart] = useState('');
   const [rangeEnd, setRangeEnd] = useState('');
+
+  // AI Practice Coach: fetched once per session when the result opens. The request
+  // counter makes sure a slow, stale response never overwrites a newer one.
+  const sessionId = stats?.session_id;
+  const [coachPlan, setCoachPlan] = useState(null);
+  const [coachState, setCoachState] = useState('idle');
+  const coachRequestRef = useRef(0);
+
+  function loadCoach(id, refresh) {
+    const requestId = ++coachRequestRef.current;
+    setCoachState('loading');
+
+    getPracticeCoach(id, refresh)
+      .then((data) => {
+        if (requestId !== coachRequestRef.current) return;
+        setCoachPlan(data);
+        setCoachState('done');
+      })
+      .catch(() => {
+        if (requestId !== coachRequestRef.current) return;
+        setCoachState('error');
+      });
+  }
+
+  useEffect(() => {
+    if (!open || !sessionId) return undefined;
+
+    setCoachPlan(null);
+    loadCoach(sessionId, false);
+
+    return () => {
+      coachRequestRef.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, sessionId]);
 
   const difficultMeasures = useMemo(
     () => stats?.difficult_measures || [],
@@ -266,6 +420,19 @@ export default function PracticeResultModal({
             )}
           </div>
 
+          <PracticeCoachCard
+            state={coachState}
+            plan={coachPlan}
+            onRetry={() => sessionId && loadCoach(sessionId, true)}
+            onPreview={(measures) => setPreviewMeasures(measures)}
+            onPractice={(measures) =>
+              onStartTargetedPractice({
+                mode: 'measures',
+                measures,
+              })
+            }
+          />
+
           <div className="border-t border-slate-800 pt-4">
             <h4 className="mb-2.5 text-xs font-semibold uppercase tracking-wide text-slate-400">
               Practice Specific Measures or Range
@@ -353,10 +520,11 @@ export default function PracticeResultModal({
                         type="button"
                         onClick={() => toggleMeasure(measure)}
                         aria-pressed={selected}
-                        className={`rounded-md py-1 text-xs font-medium transition ${selected
+                        className={`rounded-md py-1 text-xs font-medium transition ${
+                          selected
                             ? 'bg-indigo-500 text-white ring-1 ring-inset ring-indigo-300'
                             : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 active:bg-slate-600'
-                          }`}
+                        }`}
                       >
                         {measure}
                       </button>

@@ -217,3 +217,23 @@ class FeedbackMessage(BaseModel):
     frequency_actual: float
     message: str
     timestamp: float
+
+class CoachResponse(BaseModel):
+    """AI Practice Coach plan for one session (see backend/coach.py).
+
+    source is "ai" when the local LLM wrote the plan through MCP tool calls, or "rules" when
+    the deterministic fallback was used (note explains why). tools_used lists the MCP tools
+    that were called to build the plan, in order.
+    """
+    session_id: str
+    source: str
+    model: Optional[str] = None
+    summary: str
+    focus_measures: list[int]
+    suggested_tempo: int
+    steps: list[str]
+    encouragement: str = ""
+    tools_used: list[str] = []
+    generated_at: str
+    cached: bool = False
+    note: Optional[str] = None

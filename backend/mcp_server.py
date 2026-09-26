@@ -1,15 +1,17 @@
 """MAIstro MCP server.
 
-Exposes MAIstro's stored practice data (sheets, sessions, mistakes) to an
-MCP client such as Claude Desktop, so a musician or teacher can ask an AI
-assistant about their practice history after a session.
+Exposes MAIstro's stored practice data (sheets, sessions, mistakes) through the Model
+Context Protocol. Its main user is MAIstro's own AI Practice Coach (backend/coach.py):
+after a session, the backend connects to this server as an MCP client and lets a local
+LLM (Ollama) call these tools to write a practice plan. Any other MCP client, such as
+Claude Desktop or MCP Inspector, can connect to the same server.
 
-This server is READ-ONLY and runs beside the real-time practice loop; it is
-never used for pitch detection or live feedback.
+This server is READ-ONLY and runs beside the real-time practice loop; it is never used
+for pitch detection or live feedback.
 
 Transports (set MAISTRO_MCP_TRANSPORT):
   stdio            - default; the client launches this process on the same machine
-  streamable-http  - network server at http://<host>:<port>/mcp (use on the Pi)
+  streamable-http  - network server at http://<host>:<port>/mcp (used in docker-compose)
 """
 
 import json
@@ -19,6 +21,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from .db import Database, decode_notes_json
+from .practice_rules import rule_based_plan, scoped_session_stats
 
 mcp = FastMCP(
     "MAIstro",
@@ -82,62 +85,61 @@ def get_sheet_metadata(sheet_id: str, include_notes: bool = False) -> dict[str, 
 
 @mcp.tool()
 def get_session_summary(session_id: str) -> dict[str, Any]:
-    """Return performance statistics and recent mistakes for one session."""
-    if not db.get_session(session_id):
+    """Return one session's statistics, scoped exactly like MAIstro's Practice Result screen.
+
+    Includes pitch accuracy, mistakes, notes total/missed/attempted/correct, tempo,
+    instrument, the Targeted Practice scope (null = full piece), the difficult measures,
+    and the most recent mistakes.
+    """
+    stats = scoped_session_stats(db, session_id)
+    if stats is None:
         return {"error": "session_not_found", "session_id": session_id}
-    stats = db.compute_session_stats(session_id)
-    stats["recent_mistakes"] = db.get_recent_mistakes(session_id, limit=20)
+    stats["recent_mistakes"] = db.get_recent_mistakes(session_id, limit=15)
     return stats
 
 
 @mcp.tool()
 def get_difficult_measures(session_id: str) -> list[dict[str, Any]]:
-    """Return measures ranked by number of pitch mistakes in one session."""
-    return db.difficult_measures(session_id)
+    """Return measures ranked by number of pitch mistakes in one session.
+
+    Each item has measure, mistakes, avg_abs_cents (how far off pitch, on average) and notes.
+    """
+    stats = scoped_session_stats(db, session_id)
+    return stats["difficult_measures"] if stats else []
 
 
 @mcp.tool()
 def compare_sessions(session_ids: list[str]) -> list[dict[str, Any]]:
-    """Compare accuracy, mistakes and hardest measures across several sessions (max 10)."""
+    """Compare accuracy, mistakes, missed notes and hardest measures across sessions (max 10)."""
     out: list[dict[str, Any]] = []
     for sid in session_ids[:10]:
-        session = db.get_session(sid)
-        if not session:
+        stats = scoped_session_stats(db, sid)
+        if stats is None:
             out.append({"session_id": sid, "error": "session_not_found"})
             continue
-        stats = db.compute_session_stats(sid)
         out.append({
             "session_id": sid,
-            "started_at": session.get("started_at"),
-            "tempo": session.get("tempo"),
+            "started_at": stats.get("started_at"),
+            "tempo": stats.get("tempo"),
             "pitch_accuracy": stats.get("pitch_accuracy"),
             "mistakes_count": stats.get("mistakes_count"),
-            "difficult_measures": db.difficult_measures(sid)[:3],
+            "notes_missed": stats.get("notes_missed"),
+            "target_scope": stats.get("target_scope"),
+            "difficult_measures": [
+                {"measure": d["measure"], "mistakes": d["mistakes"]}
+                for d in stats["difficult_measures"][:3]
+            ],
         })
     return out
 
 
 @mcp.tool()
 def generate_practice_feedback(session_id: str) -> dict[str, Any]:
-    """Rule-based practice recommendations for one session (same rules MAIstro uses)."""
-    if not db.get_session(session_id):
+    """Rule-based practice plan for one session (the same rules MAIstro uses as a fallback)."""
+    stats = scoped_session_stats(db, session_id)
+    if stats is None:
         return {"error": "session_not_found", "session_id": session_id}
-    stats = db.compute_session_stats(session_id)
-    difficult = db.difficult_measures(session_id)
-    accuracy_pct = stats["pitch_accuracy"] * 100
-    advice: list[str] = []
-    if accuracy_pct >= 90:
-        advice.append("Pitch accuracy is strong. Increase tempo by 5 BPM only if the same accuracy is maintained twice in a row.")
-    elif accuracy_pct >= 75:
-        advice.append("Pitch accuracy is acceptable but still unstable. Repeat the most difficult measures at 10-15 BPM slower.")
-    else:
-        advice.append("Pitch accuracy needs focused slow practice. Reduce tempo by 20 BPM and isolate one difficult measure at a time.")
-    if difficult:
-        top = difficult[0]
-        advice.append(f"Start with measure {top['measure']} because it has the highest mistake count ({top['mistakes']}).")
-    if stats["mistakes_count"] == 0 and stats["pitch_frames_count"] > 0:
-        advice.append("No pitch mistakes were logged within the configured +/-50-cent tolerance.")
-    return {"session_id": session_id, "stats": stats, "difficult_measures": difficult[:5], "recommendations": advice}
+    return {"session_id": session_id, **rule_based_plan(stats)}
 
 
 # ---------------------------------------------------------------- resources

@@ -32,8 +32,8 @@ services:
       - backend
 
   mcp:
-    # Read-only MCP server so an AI client (e.g. Claude Desktop) can query practice data.
-    # Reuses the backend image; not part of the real-time practice loop.
+    # Read-only MCP server. The backend's AI Practice Coach connects to it at http://mcp:8001/mcp
+    # (MAISTRO_MCP_URL); external MCP clients can use port 8001. Not part of the real-time loop.
     build:
       context: .
       dockerfile: backend/Dockerfile

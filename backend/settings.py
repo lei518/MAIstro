@@ -93,5 +93,16 @@ OMR_SERVICE_URL = os.getenv("OMR_SERVICE_URL", "").strip()
 MAX_UPLOAD_BYTES = int(os.getenv("MAISTRO_MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
 CORS_ALLOW_ORIGINS = [x.strip() for x in os.getenv("MAISTRO_CORS_ALLOW_ORIGINS", "*").split(",") if x.strip()]
 
+# ---- AI Practice Coach (post-session, optional) -----------------------------------------
+# MAIstro's backend acts as an MCP client: it connects to the MAIstro MCP server, lets a local
+# LLM (Ollama on the laptop) call its tools, and shows the resulting practice plan on the
+# Practice Result screen. If Ollama is not configured or fails, the rule-based plan is shown.
+COACH_ENABLED = os.getenv("MAISTRO_COACH_ENABLED", "1").strip().lower() in ("1", "true", "yes")
+OLLAMA_URL = os.getenv("MAISTRO_OLLAMA_URL", "").strip().rstrip("/")   # e.g. http://192.168.100.9:11434
+OLLAMA_MODEL = os.getenv("MAISTRO_OLLAMA_MODEL", "qwen2.5:3b").strip()
+MCP_URL = os.getenv("MAISTRO_MCP_URL", "http://mcp:8001/mcp").strip()   # compose service name
+COACH_TIMEOUT_SECONDS = float(os.getenv("MAISTRO_COACH_TIMEOUT_SECONDS", "150"))
+COACH_MAX_TOOL_ROUNDS = int(os.getenv("MAISTRO_COACH_MAX_TOOL_ROUNDS", "3"))
+
 for directory in (DATA_DIR, UPLOAD_DIR, SHEET_DIR, MODEL_DIR):
     directory.mkdir(parents=True, exist_ok=True)

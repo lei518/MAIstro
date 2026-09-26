@@ -16,7 +16,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, W
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import settings
+from . import coach, settings
 from .audio import AudioStreamer
 from .db import Database, decode_notes_json
 from .model import (
@@ -29,6 +29,7 @@ from .model import (
     resolve_targeted_elapsed,
 )
 from .schemas import (
+    CoachResponse,
     EndSessionResponse,
     HealthResponse,
     RegisterInstrumentRequest,
@@ -60,6 +61,7 @@ app.add_middleware(
 
 
 db = Database()
+coach.ensure_table(db)
 pitch_estimator = PitchEstimator()
 audio_streamer = AudioStreamer()
 
@@ -780,6 +782,42 @@ def get_stats(
     stats["difficult_measures"] = difficult
 
     return StatsResponse(**stats)
+
+
+# ============================================================
+# AI PRACTICE COACH (post-session; backend acts as MCP client)
+# ============================================================
+
+@app.get(
+    "/session/{session_id}/coach",
+    response_model=CoachResponse,
+)
+async def get_practice_coach(
+    session_id: str,
+    refresh: bool = False,
+) -> CoachResponse:
+    """
+    Practice plan for a finished session. The backend connects to the MAIstro
+    MCP server, lets the local LLM (Ollama) call its tools, and returns the plan
+    it writes. Falls back to the rule-based plan if the LLM is unavailable, so
+    this endpoint always returns a recommendation for an existing session.
+    """
+
+    flush_db_writes()
+
+    result = await coach.get_coach_plan(
+        db,
+        session_id,
+        refresh=refresh,
+    )
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Session not found",
+        )
+
+    return CoachResponse(**result)
 
 
 # ============================================================
