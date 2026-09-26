@@ -51,7 +51,7 @@ function PracticeCoachCard({ state, plan, onRetry, onPractice, onPreview }) {
     <section
       aria-live="polite"
       aria-busy={state === 'loading'}
-      className="mb-5 rounded-xl border border-indigo-400/25 bg-indigo-500/[0.06] p-4"
+      className="h-full rounded-xl border border-indigo-400/25 bg-indigo-500/[0.06] p-4 [@media(max-height:640px)]:py-3"
     >
       <div className="mb-2 flex items-center justify-between gap-2">
         <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
@@ -87,17 +87,17 @@ function PracticeCoachCard({ state, plan, onRetry, onPractice, onPreview }) {
 
       {state === 'done' && plan && (
         <>
-          <p className="text-sm leading-relaxed text-slate-200">{plan.summary}</p>
+          <p className="text-sm leading-normal text-slate-200">{plan.summary}</p>
 
           {plan.steps?.length > 0 && (
-            <ol className="mt-3 list-decimal space-y-1.5 pl-5 text-sm leading-relaxed text-slate-300 marker:text-indigo-300">
+            <ol className="mt-2.5 list-decimal space-y-1 [@media(max-height:640px)]:space-y-0.5 pl-5 text-sm leading-snug text-slate-300 marker:text-indigo-300">
               {plan.steps.map((step, index) => (
                 <li key={index}>{step}</li>
               ))}
             </ol>
           )}
 
-          <p className="mt-3 text-xs text-slate-400">
+          <p className="mt-2.5 text-xs text-slate-400">
             Suggested tempo for these measures:{' '}
             <span className="font-semibold text-white">{plan.suggested_tempo} BPM</span>
           </p>
@@ -112,13 +112,13 @@ function PracticeCoachCard({ state, plan, onRetry, onPractice, onPreview }) {
               onClick={() => onPractice(focus)}
               onMouseEnter={() => onPreview(focus)}
               onFocus={() => onPreview(focus)}
-              className="mt-3 w-full rounded-lg border border-indigo-400/40 px-3.5 py-2 text-left text-sm font-medium text-indigo-100 transition hover:bg-indigo-500/15 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300"
+              className="mt-2.5 w-full rounded-lg border border-indigo-400/40 px-3.5 py-2 text-left text-sm font-medium text-indigo-100 transition hover:bg-indigo-500/15 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300"
             >
               Practice {focus.length === 1 ? 'measure' : 'measures'} {focus.join(', ')}
             </button>
           )}
 
-          <p className="mt-3 text-[11px] leading-snug text-slate-500" title={plan.note || undefined}>
+          <p className="mt-2.5 text-[11px] leading-snug text-slate-500" title={plan.note || undefined}>
             {plan.source === 'ai'
               ? `Written by a local AI model (${plan.model}) from ${describeSources(plan.tools_used)}.`
               : "The AI coach is offline, so this is MAIstro's standard rule-based plan."}
@@ -330,8 +330,12 @@ export default function PracticeResultModal({
     rangeToMeasures(Number(rangeStart), Number(rangeEnd)),
   );
 
+  // Wide two-column panel: results and next-practice choices on the left, the Practice
+  // Coach (the longest text) on the right, so everything fits without scrolling on the
+  // 10-inch touchscreen and laptop screens. It stacks into one column on narrow screens.
+  // The [@media(max-height:640px)] classes only tighten spacing on short (1024x600) screens.
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-4">
       <div
         className="absolute inset-0 bg-black/60 backdrop-blur-sm"
         onClick={onClose}
@@ -339,279 +343,288 @@ export default function PracticeResultModal({
       />
 
       <div
-        className="relative flex max-h-[85vh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl"
+        className="relative flex max-h-[calc(100vh-1.5rem)] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl"
         role="dialog"
         aria-modal="true"
         aria-label="Practice Result"
       >
-        <div className="flex-1 overflow-y-auto p-5">
-          <h3 className="mb-3 text-base font-semibold text-white">
+        <div className="flex-1 overflow-y-auto p-5 [@media(max-height:640px)]:p-4">
+          <h3 className="mb-3 text-base font-semibold text-white [@media(max-height:640px)]:mb-2">
             Practice Result
           </h3>
 
-          <div className="mb-4 rounded-xl border border-emerald-400/20 bg-emerald-500/5 p-4">
-            <div className="flex items-center justify-between">
-              <span className="text-sm text-slate-300">
-                Overall Accuracy
-              </span>
-              <span className="text-2xl font-bold text-emerald-300">
-                {pct(stats.pitch_accuracy)}
-              </span>
-            </div>
-
-            <p className="mt-1 text-xs text-slate-400">
-              {stats.mistakes_count ?? 0} mistakes
-              {stats.timing_drift_ms != null
-                ? ` · ${Math.round(stats.timing_drift_ms)}ms drift`
-                : ''}
-            </p>
-          </div>
-
-          {/*
-           * Attempt tracking (see StatsResponse in backend/schemas.py). Shown only when the
-           * backend actually computed it (notes_correct is null under the legacy
-           * MAISTRO_STATS_MODE=frame scoring, which has no concept of "attempted"). A
-           * skipped note already lowers Overall Accuracy above (its denominator is every
-           * note in the piece, not just the ones played) -- this box exists so that when
-           * accuracy dips, the musician can tell at a glance whether it is from playing
-           * notes wrong or from not attempting them at all, rather than treating both as
-           * the same kind of mistake.
-           */}
-          {stats.notes_correct != null && stats.notes_missed > 0 && (
-            <div className="mb-4 rounded-xl border border-slate-700 bg-slate-800/50 p-3 text-xs text-slate-300">
-              <div className="flex items-center justify-between">
-                <span>Correct Attempted Notes</span>
-                <span className="font-semibold text-white">
-                  {stats.notes_correct} out of {stats.notes_attempted}
-                </span>
-              </div>
-
-              <div className="mt-1 flex items-center justify-between">
-                <span>Missed Notes</span>
-                <span className="font-semibold text-amber-300">
-                  {stats.notes_missed}
-                </span>
-              </div>
-            </div>
-          )}
-
-          <div className="mb-5">
-            <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">
-              Most Incorrect Measures
-            </h4>
-
-            {difficultMeasures.length === 0 ? (
-              <p className="text-xs text-slate-400">
-                No particularly difficult measures — nice work.
-              </p>
-            ) : (
-              <ul className="flex flex-wrap gap-1.5">
-                {difficultMeasures
-                  .slice(0, RECOMMENDED_LIMIT)
-                  .map((item) => (
-                    <li
-                      key={String(item.measure)}
-                      className="rounded-full border border-rose-400/20 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-200"
-                    >
-                      Measure {item.measure} · {item.mistakes}
-                    </li>
-                  ))}
-              </ul>
-            )}
-          </div>
-
-          <PracticeCoachCard
-            state={coachState}
-            plan={coachPlan}
-            onRetry={() => sessionId && loadCoach(sessionId, true)}
-            onPreview={(measures) => setPreviewMeasures(measures)}
-            onPractice={(measures) =>
-              onStartTargetedPractice({
-                mode: 'measures',
-                measures,
-              })
-            }
-          />
-
-          <div className="border-t border-slate-800 pt-4">
-            <h4 className="mb-2.5 text-xs font-semibold uppercase tracking-wide text-slate-400">
-              Practice Specific Measures or Range
-            </h4>
-
-            {activePicker === null && (
-              <div className="flex flex-col gap-1.5">
-                {recommendedMeasures.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onStartTargetedPractice({
-                        mode: 'measures',
-                        measures: recommendedMeasures,
-                      })
-                    }
-                    onMouseEnter={() =>
-                      setPreviewMeasures(recommendedMeasures)
-                    }
-                    className="rounded-lg bg-indigo-500 px-3.5 py-2.5 text-left text-sm font-semibold text-white transition hover:bg-indigo-400 active:bg-indigo-600"
-                  >
-                    Practice recommended measures
-                    <span className="mt-0.5 block text-xs font-normal text-indigo-100/80">
-                      {recommendedMeasures
-                        .map((m) => `Measure ${m}`)
-                        .join(', ')}
-                    </span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setActivePicker('manual')}
-                  className="rounded-lg bg-slate-800 px-3.5 py-2.5 text-left text-sm font-medium text-slate-200 transition hover:bg-slate-700 active:bg-slate-600"
-                >
-                  Manually select specific measures
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActivePicker('range')}
-                  className="rounded-lg bg-slate-800 px-3.5 py-2.5 text-left text-sm font-medium text-slate-200 transition hover:bg-slate-700 active:bg-slate-600"
-                >
-                  Select a continuous range
-                </button>
-
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="mt-1 rounded-lg px-3.5 py-2 text-left text-sm font-medium text-slate-500 transition hover:text-slate-300"
-                >
-                  Don't continue practicing
-                </button>
-              </div>
-            )}
-
-            {activePicker === 'manual' && (
-              <div className="flex flex-col gap-1.5">
-                <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span>
-                    {selectedMeasures.length} measure
-                    {selectedMeasures.length === 1 ? '' : 's'}{' '}
-                    selected
+          <div className="grid gap-4 md:grid-cols-5">
+            {/* Results and next-practice choices */}
+            <div className="flex min-w-0 flex-col gap-4 md:col-span-2 [@media(max-height:640px)]:gap-3">
+              <div className="rounded-xl border border-emerald-400/20 bg-emerald-500/5 p-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-sm text-slate-300">
+                    Overall Accuracy
                   </span>
+                  <span className="text-2xl font-bold text-emerald-300">
+                    {pct(stats.pitch_accuracy)}
+                  </span>
+                </div>
 
-                  {selectedMeasures.length > 0 && (
+                <p className="mt-1 text-xs text-slate-400">
+                  {stats.mistakes_count ?? 0} mistakes
+                  {stats.timing_drift_ms != null
+                    ? ` · ${Math.round(stats.timing_drift_ms)}ms drift`
+                    : ''}
+                </p>
+
+                {/*
+                 * Attempt tracking (see StatsResponse in backend/schemas.py). Shown only when the
+                 * backend actually computed it (notes_correct is null under the legacy
+                 * MAISTRO_STATS_MODE=frame scoring, which has no concept of "attempted"). A
+                 * skipped note already lowers Overall Accuracy above (its denominator is every
+                 * note in the piece, not just the ones played) -- this row exists so that when
+                 * accuracy dips, the musician can tell at a glance whether it is from playing
+                 * notes wrong or from not attempting them at all, rather than treating both as
+                 * the same kind of mistake.
+                 */}
+                {stats.notes_correct != null && stats.notes_missed > 0 && (
+                  <dl className="mt-3 flex justify-between gap-4 border-t border-emerald-400/10 pt-3 text-xs">
+                    <div>
+                      <dt className="text-slate-400">Correct Attempted Notes</dt>
+                      <dd className="mt-0.5 font-semibold text-white">
+                        {stats.notes_correct} out of {stats.notes_attempted}
+                      </dd>
+                    </div>
+
+                    <div className="text-right">
+                      <dt className="text-slate-400">Missed Notes</dt>
+                      <dd className="mt-0.5 font-semibold text-amber-300">
+                        {stats.notes_missed}
+                      </dd>
+                    </div>
+                  </dl>
+                )}
+              </div>
+
+              <div>
+                <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">
+                  Most Incorrect Measures
+                </h4>
+
+                {difficultMeasures.length === 0 ? (
+                  <p className="text-xs text-slate-400">
+                    No particularly difficult measures — nice work.
+                  </p>
+                ) : (
+                  <ul className="flex flex-wrap gap-1.5">
+                    {difficultMeasures
+                      .slice(0, RECOMMENDED_LIMIT)
+                      .map((item) => (
+                        <li
+                          key={String(item.measure)}
+                          className="rounded-full border border-rose-400/20 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-200"
+                        >
+                          Measure {item.measure} · {item.mistakes}
+                        </li>
+                      ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="border-t border-slate-800 pt-4">
+                <h4 className="mb-2.5 text-xs font-semibold uppercase tracking-wide text-slate-400">
+                  Practice Specific Measures or Range
+                </h4>
+
+                {activePicker === null && (
+                  <div className="flex flex-col gap-1.5">
+                    {recommendedMeasures.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onStartTargetedPractice({
+                            mode: 'measures',
+                            measures: recommendedMeasures,
+                          })
+                        }
+                        onMouseEnter={() =>
+                          setPreviewMeasures(recommendedMeasures)
+                        }
+                        className="rounded-lg bg-indigo-500 px-3.5 py-2.5 text-left text-sm font-semibold text-white transition hover:bg-indigo-400 active:bg-indigo-600"
+                      >
+                        Practice recommended measures
+                        <span className="mt-0.5 block text-xs font-normal text-indigo-100/80">
+                          {recommendedMeasures
+                            .map((m) => `Measure ${m}`)
+                            .join(', ')}
+                        </span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
-                      onClick={() => setSelectedMeasures([])}
-                      className="font-medium text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline"
+                      onClick={() => setActivePicker('manual')}
+                      className="rounded-lg bg-slate-800 px-3.5 py-2.5 text-left text-sm font-medium text-slate-200 transition hover:bg-slate-700 active:bg-slate-600"
                     >
-                      Clear
+                      Manually select specific measures
                     </button>
-                  )}
-                </div>
 
-                <div className="grid max-h-44 grid-cols-8 gap-1 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/40 p-1.5">
-                  {measureNumbers.map((measure) => {
-                    const selected =
-                      selectedMeasures.includes(measure);
+                    <button
+                      type="button"
+                      onClick={() => setActivePicker('range')}
+                      className="rounded-lg bg-slate-800 px-3.5 py-2.5 text-left text-sm font-medium text-slate-200 transition hover:bg-slate-700 active:bg-slate-600"
+                    >
+                      Select a continuous range
+                    </button>
 
-                    return (
-                      <button
-                        key={measure}
-                        type="button"
-                        onClick={() => toggleMeasure(measure)}
-                        aria-pressed={selected}
-                        className={`rounded-md py-1 text-xs font-medium transition ${
-                          selected
-                            ? 'bg-indigo-500 text-white ring-1 ring-inset ring-indigo-300'
-                            : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 active:bg-slate-600'
-                        }`}
-                      >
-                        {measure}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
+                    <button
+                      type="button"
+                      onClick={onClose}
+                      className="mt-1 rounded-lg px-3.5 py-2 text-left text-sm font-medium text-slate-500 transition hover:text-slate-300"
+                    >
+                      Don't continue practicing
+                    </button>
+                  </div>
+                )}
 
-            {activePicker === 'range' && (
-              <div className="flex flex-col gap-2">
-                <div className="flex items-end gap-2">
-                  <label className="flex-1 text-xs text-slate-400">
-                    Start measure
-                    <input
-                      type="number"
-                      min="1"
-                      max={totalMeasures || undefined}
-                      value={rangeStart}
-                      onChange={(event) =>
-                        setRangeStart(event.target.value)
+                {activePicker === 'manual' && (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-xs text-slate-400">
+                      <span>
+                        {selectedMeasures.length} measure
+                        {selectedMeasures.length === 1 ? '' : 's'}{' '}
+                        selected
+                      </span>
+
+                      {selectedMeasures.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedMeasures([])}
+                          className="font-medium text-slate-400 underline-offset-2 hover:text-slate-200 hover:underline"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid max-h-44 grid-cols-8 gap-1 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/40 p-1.5">
+                      {measureNumbers.map((measure) => {
+                        const selected =
+                          selectedMeasures.includes(measure);
+
+                        return (
+                          <button
+                            key={measure}
+                            type="button"
+                            onClick={() => toggleMeasure(measure)}
+                            aria-pressed={selected}
+                            className={`rounded-md py-1 text-xs font-medium transition ${
+                              selected
+                                ? 'bg-indigo-500 text-white ring-1 ring-inset ring-indigo-300'
+                                : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 active:bg-slate-600'
+                            }`}
+                          >
+                            {measure}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {activePicker === 'range' && (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex items-end gap-2">
+                      <label className="flex-1 text-xs text-slate-400">
+                        Start measure
+                        <input
+                          type="number"
+                          min="1"
+                          max={totalMeasures || undefined}
+                          value={rangeStart}
+                          onChange={(event) =>
+                            setRangeStart(event.target.value)
+                          }
+                          placeholder="e.g. 5"
+                          className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                        />
+                      </label>
+
+                      <span className="pb-2.5 text-slate-500">
+                        –
+                      </span>
+
+                      <label className="flex-1 text-xs text-slate-400">
+                        End measure
+                        <input
+                          type="number"
+                          min="1"
+                          max={totalMeasures || undefined}
+                          value={rangeEnd}
+                          onChange={(event) =>
+                            setRangeEnd(event.target.value)
+                          }
+                          placeholder="e.g. 10"
+                          className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                        />
+                      </label>
+                    </div>
+
+                    {!rangeValid &&
+                      (rangeStart !== '' || rangeEnd !== '') && (
+                        <p className="text-xs text-amber-300/80">
+                          Enter a valid range — end must be the same
+                          as or after the start measure.
+                        </p>
+                      )}
+                  </div>
+                )}
+
+                {activePicker !== null && (
+                  <div className="mt-3 flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActivePicker(null)}
+                      className="rounded-lg bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-300 transition hover:bg-slate-700"
+                    >
+                      Back
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={
+                        activePicker === 'manual'
+                          ? selectedMeasures.length === 0
+                          : !rangeValid
                       }
-                      placeholder="e.g. 5"
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
-                    />
-                  </label>
-
-                  <span className="pb-2.5 text-slate-500">
-                    –
-                  </span>
-
-                  <label className="flex-1 text-xs text-slate-400">
-                    End measure
-                    <input
-                      type="number"
-                      min="1"
-                      max={totalMeasures || undefined}
-                      value={rangeEnd}
-                      onChange={(event) =>
-                        setRangeEnd(event.target.value)
+                      onClick={
+                        activePicker === 'manual'
+                          ? confirmManualMeasures
+                          : confirmRange
                       }
-                      placeholder="e.g. 10"
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
-                    />
-                  </label>
-                </div>
-
-                {!rangeValid &&
-                  (rangeStart !== '' || rangeEnd !== '') && (
-                    <p className="text-xs text-amber-300/80">
-                      Enter a valid range — end must be the same
-                      as or after the start measure.
-                    </p>
-                  )}
+                      className="rounded-lg bg-indigo-500 px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Start Practice
+                    </button>
+                  </div>
+                )}
               </div>
-            )}
+            </div>
+
+            {/* Practice Coach gets the wider column: it holds the most text. */}
+            <div className="min-w-0 md:col-span-3">
+              <PracticeCoachCard
+                state={coachState}
+                plan={coachPlan}
+                onRetry={() => sessionId && loadCoach(sessionId, true)}
+                onPreview={(measures) => setPreviewMeasures(measures)}
+                onPractice={(measures) =>
+                  onStartTargetedPractice({
+                    mode: 'measures',
+                    measures,
+                  })
+                }
+              />
+            </div>
           </div>
         </div>
 
-        {activePicker !== null && (
-          <div className="flex shrink-0 justify-end gap-2 border-t border-slate-800 bg-slate-900 p-4">
-            <button
-              type="button"
-              onClick={() => setActivePicker(null)}
-              className="rounded-lg bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-300 transition hover:bg-slate-700"
-            >
-              Back
-            </button>
-
-            <button
-              type="button"
-              disabled={
-                activePicker === 'manual'
-                  ? selectedMeasures.length === 0
-                  : !rangeValid
-              }
-              onClick={
-                activePicker === 'manual'
-                  ? confirmManualMeasures
-                  : confirmRange
-              }
-              className="rounded-lg bg-indigo-500 px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Start Practice
-            </button>
-          </div>
-        )}
       </div>
     </div>
   );
