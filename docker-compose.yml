@@ -31,11 +31,22 @@ services:
     depends_on:
       - backend
 
-  mqtt:
-    image: eclipse-mosquitto:2
-    container_name: maistro-mqtt
+  mcp:
+    # Read-only MCP server so an AI client (e.g. Claude Desktop) can query practice data.
+    # Reuses the backend image; not part of the real-time practice loop.
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: maistro-mcp
     restart: unless-stopped
+    command: ["python", "-m", "backend.mcp_server"]
+    environment:
+      MAISTRO_MCP_TRANSPORT: streamable-http
+      MAISTRO_MCP_HOST: 0.0.0.0
+      MAISTRO_MCP_PORT: "8001"
     ports:
-      - "1883:1883"
+      - "8001:8001"
     volumes:
-      - ./config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./backend/data:/app/backend/data
+    depends_on:
+      - backend
