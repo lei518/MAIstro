@@ -213,6 +213,34 @@ export default function PracticeResultModal({
             </p>
           </div>
 
+          {/*
+           * Attempt tracking (see StatsResponse in backend/schemas.py). Shown only when the
+           * backend actually computed it (notes_correct is null under the legacy
+           * MAISTRO_STATS_MODE=frame scoring, which has no concept of "attempted"). A
+           * skipped note already lowers Overall Accuracy above (its denominator is every
+           * note in the piece, not just the ones played) -- this box exists so that when
+           * accuracy dips, the musician can tell at a glance whether it is from playing
+           * notes wrong or from not attempting them at all, rather than treating both as
+           * the same kind of mistake.
+           */}
+          {stats.notes_correct != null && stats.notes_missed > 0 && (
+            <div className="mb-4 rounded-xl border border-slate-700 bg-slate-800/50 p-3 text-xs text-slate-300">
+              <div className="flex items-center justify-between">
+                <span>Correct Attempted Notes</span>
+                <span className="font-semibold text-white">
+                  {stats.notes_correct} out of {stats.notes_attempted}
+                </span>
+              </div>
+
+              <div className="mt-1 flex items-center justify-between">
+                <span>Missed Notes</span>
+                <span className="font-semibold text-amber-300">
+                  {stats.notes_missed}
+                </span>
+              </div>
+            </div>
+          )}
+
           <div className="mb-5">
             <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">
               Most Incorrect Measures
@@ -325,11 +353,10 @@ export default function PracticeResultModal({
                         type="button"
                         onClick={() => toggleMeasure(measure)}
                         aria-pressed={selected}
-                        className={`rounded-md py-1 text-xs font-medium transition ${
-                          selected
+                        className={`rounded-md py-1 text-xs font-medium transition ${selected
                             ? 'bg-indigo-500 text-white ring-1 ring-inset ring-indigo-300'
                             : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 active:bg-slate-600'
-                        }`}
+                          }`}
                       >
                         {measure}
                       </button>

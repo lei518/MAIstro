@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 from typing import Any, Optional
 
-from .settings import DB_PATH, PITCH_TOLERANCE_CENTS, PITCH_WRONG_NOTE_CENTS
+from .settings import DB_PATH, PITCH_CONFIDENCE_MIN, PITCH_TOLERANCE_CENTS, PITCH_WRONG_NOTE_CENTS
 from .utils import utc_now_iso
 
 # ---- Practice-result scoring --------------------------------------------------------------
@@ -24,6 +25,13 @@ STATS_MODE = os.getenv("MAISTRO_STATS_MODE", "note").strip().lower()
 STATS_MIN_CONFIDENCE = float(os.getenv("MAISTRO_STATS_MIN_CONFIDENCE", "0.6"))
 STATS_MIN_FRAMES = int(os.getenv("MAISTRO_STATS_MIN_FRAMES", "4"))
 STATS_WRONG_SHARE = float(os.getenv("MAISTRO_STATS_WRONG_SHARE", "0.5"))
+
+# Mirrors main.py's hardware timing tolerance (same env var names, same defaults), so a note
+# is only ever called "missed" once nothing was heard for its whole duration PLUS the same
+# slack the live matcher already gives a player running a little late or early -- using a
+# tighter window here would flag notes the live feedback itself would not have flagged.
+MISSED_LATE_SECONDS = float(os.getenv("MAISTRO_TIMING_LATE_SECONDS", "0.8"))
+MISSED_EARLY_SECONDS = float(os.getenv("MAISTRO_TIMING_EARLY_SECONDS", "0.35"))
 
 
 class Database:
@@ -734,6 +742,124 @@ class Database:
         return stats
 
     # ============================================================
+    # MISSED NOTES
+    # ============================================================
+
+    def missed_notes(
+        self,
+        session_id: str,
+        sheet: dict[str, Any],
+        tempo: int,
+        note_index_filter: Optional[set[int]] = None,
+    ) -> set[int]:
+        """Note indices (from the sheet, rests excluded) with NO pitch_data rows at all
+        inside their own time window (padded by MISSED_EARLY_SECONDS / MISSED_LATE_SECONDS,
+        the same slack the live matcher gives a player running late or early) -- nothing was
+        heard while that note was due, not even a low-confidence reading, as opposed to a
+        note that was attempted but too quiet/brief to confidently judge (see note_results'
+        STATS_MIN_FRAMES -- that case counts as attempted, not missed).
+
+        The padding is clamped so it never crosses into a NEIGHBOURING note's own nominal
+        window. MISSED_LATE_SECONDS (0.8s by default) is longer than plenty of real notes,
+        so two adjacent notes sharing the same pitch (or close in time generally) would
+        otherwise let the correctly, on-time played NEXT note's own readings satisfy the
+        PREVIOUS note's padded window and mask it as "attempted" when it was actually
+        skipped -- confirmed directly against a real session: an unpadded, unclamped window
+        undercounted missed notes exactly this way.
+
+        Every pitch_data row, at every confidence, is written whenever the pitch estimator
+        returns anything at all (see main.py's hardware loop and PitchEstimator.estimate),
+        so an empty (clamped) window really does mean silence throughout -- PROVIDED
+        PITCH_MIN_RMS is set above the room's own noise floor (see settings.py); without it,
+        ambient sound alone can register a low-confidence reading and make a genuinely
+        skipped note look attempted instead. Calibrate PITCH_MIN_RMS with mic_test.py if
+        "missed" undercounts.
+        """
+        notes = sheet["notes_json"]
+
+        if isinstance(notes, str):
+            notes = json.loads(notes)
+
+        spq = 60.0 / max(int(tempo or 120), 1)
+
+        sounding = [n for n in notes if not n.get("is_rest")]
+
+        windows: list[tuple[int, float, float]] = []
+
+        for position, note in enumerate(sounding):
+            own_start = float(note["start_quarter"]) * spq
+            own_stop = own_start + float(note["duration_quarter"]) * spq
+
+            start = own_start - MISSED_EARLY_SECONDS
+            stop = own_stop + MISSED_LATE_SECONDS
+
+            if position > 0:
+                prev_stop = (
+                    float(sounding[position - 1]["start_quarter"])
+                    + float(sounding[position - 1]["duration_quarter"])
+                ) * spq
+                start = max(start, prev_stop)
+
+            if position + 1 < len(sounding):
+                next_start = float(sounding[position + 1]["start_quarter"]) * spq
+                stop = min(stop, next_start)
+
+            windows.append((note["index"], start, max(stop, start)))
+
+        with self.connect() as conn:
+            # A single very-low-confidence reading right at a note's boundary is not
+            # reliable evidence of an attempt -- it is often just the natural decay/release
+            # tail of the PREVIOUS note bleeding into the rolling analysis window a moment
+            # after that note actually ended (confirmed directly: ~0.1 confidence, right at
+            # a boundary, in an otherwise genuinely silent window). PITCH_CONFIDENCE_MIN is
+            # the same bar the app already uses elsewhere for "a real enough reading to act
+            # on" (the mistake-insertion gate), so a note only escapes "missed" once
+            # something crosses that same bar, not merely because a row exists at all.
+            rows = conn.execute(
+                "SELECT timestamp FROM pitch_data WHERE session_id=? AND confidence >= ? ORDER BY timestamp",
+                (session_id, PITCH_CONFIDENCE_MIN),
+            ).fetchall()
+
+        timestamps = [float(r["timestamp"]) for r in rows]
+
+        missed: set[int] = set()
+
+        for index, start, stop in windows:
+            if note_index_filter is not None and index not in note_index_filter:
+                continue
+
+            # Any timestamp landing in [start, stop) means SOME sound was picked up while
+            # this note was due, whichever note it ended up attributed to -- attribution
+            # quirks near a boundary do not matter here, only whether the room was silent.
+            lo = bisect_left(timestamps, start)
+            hi = bisect_right(timestamps, stop)
+
+            if lo == hi:
+                missed.add(index)
+
+        return missed
+
+    def notes_in_scope(
+        self,
+        sheet: dict[str, Any],
+        note_index_filter: Optional[set[int]] = None,
+    ) -> set[int]:
+        """Every non-rest note index in the sheet, or just the ones note_index_filter keeps
+        (Targeted Practice re-scoring a session to a handful of measures) -- the denominator
+        "missed" and "attempted" are measured against."""
+        notes = sheet["notes_json"]
+
+        if isinstance(notes, str):
+            notes = json.loads(notes)
+
+        return {
+            note["index"]
+            for note in notes
+            if not note.get("is_rest")
+            and (note_index_filter is None or note["index"] in note_index_filter)
+        }
+
+    # ============================================================
     # NOTE-LEVEL RESULTS
     # ============================================================
 
@@ -860,6 +986,8 @@ class Database:
                 (session_id,),
             ).fetchone()
 
+        sheet = self.get_sheet(session["sheet_id"]) if session else None
+
         valid = [
             abs(float(row["cent_diff"])) <= 50
             for row in frames
@@ -872,20 +1000,42 @@ class Database:
             else 0.0
         )
 
-        if STATS_MODE != "frame":
+        notes_total = 0
+        notes_missed = 0
+        notes_attempted = 0
+        notes_correct: Optional[int] = None
+
+        if STATS_MODE != "frame" and sheet is not None:
             note_results = self.note_results(
                 session_id,
                 note_index_filter,
             )
+
+            scope = self.notes_in_scope(sheet, note_index_filter)
+            missed = self.missed_notes(session_id, sheet, session["tempo"], note_index_filter)
+
+            notes_total = len(scope)
+            notes_missed = len(missed)
+            notes_attempted = notes_total - notes_missed
+
             # If no note had enough confident readings to judge (very quiet playing, or a
             # register the detector is unsure about), keep the per-reading numbers computed
-            # above rather than reporting a misleading 0 %.
-            if note_results:
+            # above rather than reporting a misleading 0 %. Same fallback if the sheet had
+            # no notes at all to begin with.
+            if note_results or notes_missed:
                 wrong_notes = sum(
                     1 for r in note_results.values() if r["wrong"]
                 )
+
+                # A note that was attempted (something was heard) but never collected
+                # enough confident readings to judge (fewer than STATS_MIN_FRAMES) is
+                # neither in note_results nor in "missed" -- there is no evidence it was
+                # wrong, so it counts toward accuracy the same as a confirmed-correct note,
+                # not against it (see the design discussion this implements).
+                notes_correct = notes_total - notes_missed - wrong_notes
+
                 pitch_accuracy = (
-                    (len(note_results) - wrong_notes) / len(note_results)
+                    notes_correct / notes_total if notes_total else 0.0
                 )
                 mistakes_count = wrong_notes
 
@@ -899,6 +1049,12 @@ class Database:
             "pitch_accuracy": float(pitch_accuracy),
             "timing_drift_ms": float(timing_drift_ms),
             "mistakes_count": int(mistakes_count),
+            "notes_total": int(notes_total),
+            "notes_missed": int(notes_missed),
+            "notes_attempted": int(notes_attempted),
+            "notes_correct": (
+                int(notes_correct) if notes_correct is not None else None
+            ),
             "started_at": (
                 session["started_at"]
                 if session

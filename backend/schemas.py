@@ -180,6 +180,17 @@ class StatsResponse(BaseModel):
     pitch_accuracy: float
     timing_drift_ms: float
     mistakes_count: int
+    # Attempt tracking: notes_total is every non-rest note in scope (the whole sheet, or the
+    # Targeted Practice measures re-scored); notes_missed is how many had NO sound at all
+    # during their time window (see db.py's missed_notes); notes_attempted = total - missed;
+    # notes_correct = attempted - mistakes_count (an attempted-but-unjudged note, too quiet
+    # or brief to confidently score, counts as correct -- see compute_session_stats).
+    # pitch_accuracy = notes_correct / notes_total, so a skipped note costs the same as a
+    # wrong one instead of being silently excluded from the percentage.
+    notes_total: int = 0
+    notes_missed: int = 0
+    notes_attempted: int = 0
+    notes_correct: Optional[int] = None
     started_at: str
     ended_at: Optional[str]
     recent_mistakes: list[dict[str, Any]] = Field(

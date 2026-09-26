@@ -14,6 +14,7 @@ backend/data/sheets/*
 backend/models/*.tflite
 backend/models/*.onnx
 backend/models/*.pkl
+!backend/models/crepe.tflite
 .DS_Store
 
 laptop_omr/uploads/
