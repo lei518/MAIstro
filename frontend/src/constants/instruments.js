@@ -38,6 +38,39 @@ export function getInstrument(id) {
 }
 
 /**
+ * Per-instrument tuning correction, feedback-redesign work: "push the
+ * barrel in" is right for a clarinet and wrong for a flute, so the
+ * live status hint has to pick an instrument-specific action rather
+ * than ship one instrument's wording for all three. Shortening the
+ * effective tube length (pushing the named part further in) raises
+ * pitch; lengthening it (pulling out) lowers pitch -- the same
+ * direction for all three instruments, only the part named changes.
+ */
+const TUNING_HINTS = {
+    flute: {
+        sharp: 'Pull the headjoint out',
+        flat: 'Push the headjoint in',
+    },
+    clarinet_bb: {
+        sharp: 'Pull the barrel out',
+        flat: 'Push the barrel in',
+    },
+    alto_sax_eb: {
+        sharp: 'Pull the mouthpiece out',
+        flat: 'Push the mouthpiece in',
+    },
+};
+
+/**
+ * `direction` is 'sharp' or 'flat' (see utils/pitchDisplay.js
+ * getPitchState) -- null for any other state, since "in tune",
+ * "wrong note" and "not heard" aren't tuning adjustments.
+ */
+export function getTuningHint(instrumentId, direction) {
+    return TUNING_HINTS[instrumentId]?.[direction] || null;
+}
+
+/**
  * Human-readable label for an instrument id, e.g.
  * "Clarinet · B♭". Falls back to '--' for unknown/missing ids.
  */

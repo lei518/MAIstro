@@ -83,7 +83,7 @@ function SheetCard({
             >
                 <div className="mb-1.5 flex items-start justify-between gap-2">
                     <h3
-                        className="min-w-0 truncate text-sm font-medium text-white"
+                        className="min-w-0 truncate text-sm font-medium text-ink-strong"
                         title={sheetItem.filename}
                     >
                         {sheetItem.filename}
@@ -290,7 +290,7 @@ export default function SheetLibrary({ onSheetSelected }) {
                     <button
                         type="button"
                         onClick={refresh}
-                        className="mt-2 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700 hover:text-white"
+                        className="mt-2 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700 hover:text-ink-strong"
                     >
                         Try again
                     </button>

@@ -120,14 +120,34 @@ def readable_difficult_measures(db, sheet_id: Optional[str], difficult: list[dic
 
 
 def readable_mistakes(db, sheet_id: Optional[str], mistakes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # NOTE: three separate paths render a mistake row --
+    # Controls.jsx's two "Recent Issues" lists (live session UI) and this
+    # function (AI coach / MCP tools). They were brought into sync once
+    # (expected note + played note + signed cents, all three places), but
+    # nothing enforces staying in sync -- the next person to change one is
+    # likely to fix it there and miss the other two. Not refactored into a
+    # single shared implementation now; just flagged so the duplication is
+    # visible instead of silent.
+    from .utils import frequency_to_note_name
+
     notes = _sheet_notes(db, sheet_id)
     out = []
     for m in mistakes:
         note = notes.get(m.get("note_index"))
         cents = m.get("cent_diff")
+        actual_freq = m.get("actual_freq")
         out.append({
             "measure": note.get("measure") if note else None,
             "written_note": note.get("name") if note else None,
+            # "You played G#4 instead of A4" is more actionable for the coach to say than
+            # the expected note alone -- actual_freq already existed on every mistake row,
+            # just never converted to a name here (same frequency_to_note_name conversion
+            # pitch_update/the mistake WS message already use).
+            "played_note": (
+                frequency_to_note_name(actual_freq)
+                if actual_freq is not None
+                else None
+            ),
             "cents_off": int(round(cents)) if cents is not None else None,
             "direction": ("sharp" if cents > 0 else "flat") if cents else None,
         })

@@ -182,15 +182,35 @@ class StatsResponse(BaseModel):
     mistakes_count: int
     # Attempt tracking: notes_total is every non-rest note in scope (the whole sheet, or the
     # Targeted Practice measures re-scored); notes_missed is how many had NO sound at all
-    # during their time window (see db.py's missed_notes); notes_attempted = total - missed;
-    # notes_correct = attempted - mistakes_count (an attempted-but-unjudged note, too quiet
-    # or brief to confidently score, counts as correct -- see compute_session_stats).
-    # pitch_accuracy = notes_correct / notes_total, so a skipped note costs the same as a
-    # wrong one instead of being silently excluded from the percentage.
+    # during their time window (see db.py's missed_notes); notes_attempted = total - missed.
+    # notes_uncertain is how many were attempted but every reading was too low-confidence to
+    # trust (see db.py's uncertain_notes) -- these are excluded from pitch_accuracy entirely
+    # (neither correct nor wrong), unlike a missed note, which still counts against accuracy.
+    # notes_correct = (total - uncertain) - missed - mistakes_count; pitch_accuracy =
+    # notes_correct / (total - uncertain). A skipped (missed) note costs the same as a wrong
+    # one rather than being silently excluded from the percentage; an uncertain note is
+    # excluded from the percentage rather than silently counted as correct (see
+    # compute_session_stats for both).
     notes_total: int = 0
     notes_missed: int = 0
     notes_attempted: int = 0
+    notes_uncertain: int = 0
+    # Instrumentation only (feedback-states follow-up item 4) -- does NOT affect
+    # pitch_accuracy. Notes with SOME confident readings but fewer than STATS_MIN_FRAMES of
+    # them still count as correct with no real evidence, same gap uncertain_notes closed for
+    # the all-low-confidence case but deliberately did not extend to this one (see db.py's
+    # insufficient_frame_notes). Whether this also needs closing is a call to make from real
+    # session numbers, not a priori.
+    notes_insufficient_frames: int = 0
     notes_correct: Optional[int] = None
+    # Reported (pitch_accuracy) is a point estimate between two equally-defensible
+    # treatments of an uncertain note, not a ground truth -- see compute_session_stats.
+    # Both bounds share pitch_accuracy's own denominator philosophy (full notes_total, not
+    # the reported figure's reduced scored_total), which is what makes them bounds ON the
+    # reported figure rather than a ratio over a different population. Null wherever
+    # pitch_accuracy itself falls back to the frame-level number (see compute_session_stats).
+    pitch_accuracy_lower_bound: Optional[float] = None
+    pitch_accuracy_upper_bound: Optional[float] = None
     started_at: str
     ended_at: Optional[str]
     recent_mistakes: list[dict[str, Any]] = Field(

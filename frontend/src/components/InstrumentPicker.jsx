@@ -26,13 +26,13 @@ export default function InstrumentPicker({
                             }`}
                     >
                         {selected && (
-                            <div className="absolute right-3 top-3 flex h-5 w-5 items-center justify-center rounded-full bg-indigo-500 text-[10px] font-bold text-white">
+                            <div className="absolute right-3 top-3 flex h-5 w-5 items-center justify-center rounded-full bg-indigo-500 text-[10px] font-bold text-on-indigo">
                                 ✓
                             </div>
                         )}
 
                         <div className="mb-2">
-                            <h3 className="text-sm font-semibold text-white">
+                            <h3 className="text-sm font-semibold text-ink-strong">
                                 {instrument.name}
                             </h3>
 

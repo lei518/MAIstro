@@ -33,6 +33,34 @@ STATS_WRONG_SHARE = float(os.getenv("MAISTRO_STATS_WRONG_SHARE", "0.5"))
 MISSED_LATE_SECONDS = float(os.getenv("MAISTRO_TIMING_LATE_SECONDS", "0.8"))
 MISSED_EARLY_SECONDS = float(os.getenv("MAISTRO_TIMING_EARLY_SECONDS", "0.35"))
 
+# ---- Accuracy formula versioning ----------------------------------------------------------
+# sessions.pitch_accuracy is a STORED column, written once by finish_session and read
+# directly by get_practice_history (the Practice History list) rather than recomputed on
+# every read -- unlike compute_session_stats' live callers (GET /stats/{id}), which always
+# reflect whatever formula is live today. That split meant a formula change (adding
+# uncertain_notes exclusion, below) would silently mix two different definitions in the same
+# history list with no marker: old sessions keep their original stored figure, new ones get
+# the new one, and a user reads a definitional change as a drop in their playing.
+#
+# CURRENT_STATS_VERSION is bumped whenever the accuracy FORMULA itself changes (not for a
+# threshold tuning that was already in effect -- this is about the shape of the computation,
+# not its constants). get_practice_history recomputes every session live under today's
+# formula for DISPLAY, so the numbers shown are always internally consistent; the ORIGINAL
+# stored value is preserved separately (sessions.pitch_accuracy_original, sessions.
+# stats_version -- see the DATABASE MIGRATION block in init()) so nothing is overwritten and
+# the frontend can render a one-time "methodology updated" marker at the point in a
+# chronological list where stats_version changes, rather than a silent number jump.
+#
+#   v1 -- original formula. A note with zero CONFIDENT (>=STATS_MIN_CONFIDENCE) readings was
+#         counted as correct by omission: neither "missed" (something below even
+#         PITCH_CONFIDENCE_MIN was heard) nor "wrong" (never reached note_results at all),
+#         so it fell through both checks and inflated the reported percentage.
+#   v2 -- adds uncertain_notes: a note with SOME reading in its window but ALL of them below
+#         STATS_MIN_CONFIDENCE is now excluded from the accuracy ratio entirely (neither
+#         numerator nor denominator) instead of counted as correct. See uncertain_notes and
+#         compute_session_stats.
+CURRENT_STATS_VERSION = 2
+
 
 class Database:
     def __init__(self, path: Path = DB_PATH):
@@ -82,6 +110,13 @@ class Database:
                     pitch_accuracy REAL DEFAULT 0,
                     timing_drift_ms REAL DEFAULT 0,
                     mistakes_count INTEGER DEFAULT 0,
+                    -- See "Accuracy formula versioning" above. stats_version is the
+                    -- formula pitch_accuracy was computed under; pitch_accuracy_original
+                    -- is only ever set by the one-time migration backfill, never by
+                    -- finish_session, and preserves what a session originally reported
+                    -- before any later recomputation-for-display.
+                    stats_version INTEGER NOT NULL DEFAULT 1,
+                    pitch_accuracy_original REAL,
                     FOREIGN KEY(sheet_id) REFERENCES sheets(sheet_id)
                 );
 
@@ -164,6 +199,52 @@ class Database:
                     """
                     ALTER TABLE sessions
                     ADD COLUMN target_scope_json TEXT
+                    """
+                )
+
+            # stats_version / pitch_accuracy_original: see "Accuracy formula
+            # versioning" near the top of this file. DEFAULT 1 on the new
+            # column means every pre-existing row is correctly labeled as
+            # having been scored under the ONLY formula that existed before
+            # this migration, with no backfill needed for the version number
+            # itself -- only the archival copy (next block) needs a one-time
+            # write.
+            stats_version_is_new = "stats_version" not in session_columns
+
+            if stats_version_is_new:
+                conn.execute(
+                    """
+                    ALTER TABLE sessions
+                    ADD COLUMN stats_version INTEGER NOT NULL DEFAULT 1
+                    """
+                )
+
+            if "pitch_accuracy_original" not in session_columns:
+                conn.execute(
+                    """
+                    ALTER TABLE sessions
+                    ADD COLUMN pitch_accuracy_original REAL
+                    """
+                )
+
+            # One-time archival backfill: preserve whatever is CURRENTLY in
+            # pitch_accuracy for every row scored under v1, before anything
+            # ever recomputes/overwrites it for display. Guarded by
+            # stats_version_is_new so this only ever runs on the single
+            # migration that introduces the column -- on every later
+            # startup, the column already exists and this block is skipped
+            # entirely, so a row finished under v1 and never since reopened
+            # keeps its original archival copy untouched. Does not touch
+            # stats_version itself (stays at its DEFAULT 1, see above) --
+            # only pitch_accuracy_original is new data here.
+            if stats_version_is_new:
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET pitch_accuracy_original = pitch_accuracy
+                    WHERE stats_version = 1
+                      AND pitch_accuracy_original IS NULL
+                      AND pitch_accuracy IS NOT NULL
                     """
                 )
 
@@ -584,6 +665,20 @@ class Database:
     def get_practice_history(
         self,
     ) -> list[dict[str, Any]]:
+        """Every ended session, newest first. pitch_accuracy/mistakes_count here are the
+        LIVE recomputation (compute_session_stats), not the frozen stored column -- see
+        "Accuracy formula versioning" near the top of this file. That keeps every row in
+        this list on today's formula regardless of when the session actually happened, so
+        the series never silently mixes two definitions. stats_version and
+        pitch_accuracy_original are the raw stored values (never recomputed), there so the
+        frontend can render a one-time "methodology updated" marker at the point in this
+        chronological list where stats_version changes, instead of the recomputed numbers
+        just jumping with no explanation.
+
+        One compute_session_stats call per session (each doing its own pitch_data/mistakes
+        queries) rather than a single batched query -- straightforward but O(n) round trips
+        for a history of n sessions. Fine at the session counts a practice app actually
+        accumulates; revisit if this list ever needs to scale past that."""
         with self.connect() as conn:
             rows = conn.execute(
                 """
@@ -602,9 +697,10 @@ class Database:
                     s.started_at,
                     s.ended_at,
 
-                    s.pitch_accuracy,
                     s.timing_drift_ms,
-                    s.mistakes_count
+
+                    s.stats_version,
+                    s.pitch_accuracy_original
 
                 FROM sessions s
 
@@ -617,7 +713,17 @@ class Database:
                 """
             ).fetchall()
 
-        return [dict(row) for row in rows]
+        history = []
+
+        for row in rows:
+            entry = dict(row)
+            live = self.compute_session_stats(entry["session_id"])
+            entry["pitch_accuracy"] = live["pitch_accuracy"]
+            entry["mistakes_count"] = live["mistakes_count"]
+            entry["notes_uncertain"] = live["notes_uncertain"]
+            history.append(entry)
+
+        return history
 
     # ============================================================
     # PITCH DATA
@@ -725,7 +831,8 @@ class Database:
                     ended_at=?,
                     pitch_accuracy=?,
                     timing_drift_ms=?,
-                    mistakes_count=?
+                    mistakes_count=?,
+                    stats_version=?
                 WHERE session_id=?
                 """,
                 (
@@ -733,6 +840,7 @@ class Database:
                     stats["pitch_accuracy"],
                     stats["timing_drift_ms"],
                     stats["mistakes_count"],
+                    CURRENT_STATS_VERSION,
                     session_id,
                 ),
             )
@@ -745,35 +853,21 @@ class Database:
     # MISSED NOTES
     # ============================================================
 
-    def missed_notes(
+    def _note_time_windows(
         self,
-        session_id: str,
         sheet: dict[str, Any],
         tempo: int,
-        note_index_filter: Optional[set[int]] = None,
-    ) -> set[int]:
-        """Note indices (from the sheet, rests excluded) with NO pitch_data rows at all
-        inside their own time window (padded by MISSED_EARLY_SECONDS / MISSED_LATE_SECONDS,
-        the same slack the live matcher gives a player running late or early) -- nothing was
-        heard while that note was due, not even a low-confidence reading, as opposed to a
-        note that was attempted but too quiet/brief to confidently judge (see note_results'
-        STATS_MIN_FRAMES -- that case counts as attempted, not missed).
+    ) -> list[tuple[int, float, float]]:
+        """Shared by missed_notes and uncertain_notes: each sounding (non-rest) note's own
+        [start, stop) window, padded by MISSED_EARLY_SECONDS / MISSED_LATE_SECONDS (the same
+        slack the live matcher gives a player running late or early) and clamped so the
+        padding never crosses into a NEIGHBOURING note's own nominal window.
 
-        The padding is clamped so it never crosses into a NEIGHBOURING note's own nominal
-        window. MISSED_LATE_SECONDS (0.8s by default) is longer than plenty of real notes,
-        so two adjacent notes sharing the same pitch (or close in time generally) would
-        otherwise let the correctly, on-time played NEXT note's own readings satisfy the
-        PREVIOUS note's padded window and mask it as "attempted" when it was actually
-        skipped -- confirmed directly against a real session: an unpadded, unclamped window
-        undercounted missed notes exactly this way.
-
-        Every pitch_data row, at every confidence, is written whenever the pitch estimator
-        returns anything at all (see main.py's hardware loop and PitchEstimator.estimate),
-        so an empty (clamped) window really does mean silence throughout -- PROVIDED
-        PITCH_MIN_RMS is set above the room's own noise floor (see settings.py); without it,
-        ambient sound alone can register a low-confidence reading and make a genuinely
-        skipped note look attempted instead. Calibrate PITCH_MIN_RMS with mic_test.py if
-        "missed" undercounts.
+        MISSED_LATE_SECONDS (0.8s by default) is longer than plenty of real notes, so two
+        adjacent notes sharing the same pitch (or close in time generally) would otherwise
+        let the correctly, on-time played NEXT note's own readings satisfy the PREVIOUS
+        note's padded window -- confirmed directly against a real session: an unpadded,
+        unclamped window undercounted missed notes exactly this way.
         """
         notes = sheet["notes_json"]
 
@@ -805,6 +899,32 @@ class Database:
                 stop = min(stop, next_start)
 
             windows.append((note["index"], start, max(stop, start)))
+
+        return windows
+
+    def missed_notes(
+        self,
+        session_id: str,
+        sheet: dict[str, Any],
+        tempo: int,
+        note_index_filter: Optional[set[int]] = None,
+    ) -> set[int]:
+        """Note indices (from the sheet, rests excluded) with NO pitch_data rows at all
+        inside their own time window -- nothing was heard while that note was due, not even
+        a low-confidence reading, as opposed to a note that was attempted but too quiet/brief
+        to confidently judge (see note_results' STATS_MIN_FRAMES -- that case counts as
+        attempted, not missed) or attempted with readings that never reached a trustworthy
+        confidence at all (see uncertain_notes, just below).
+
+        Every pitch_data row, at every confidence, is written whenever the pitch estimator
+        returns anything at all (see main.py's hardware loop and PitchEstimator.estimate),
+        so an empty (clamped) window really does mean silence throughout -- PROVIDED
+        PITCH_MIN_RMS is set above the room's own noise floor (see settings.py); without it,
+        ambient sound alone can register a low-confidence reading and make a genuinely
+        skipped note look attempted instead. Calibrate PITCH_MIN_RMS with mic_test.py if
+        "missed" undercounts.
+        """
+        windows = self._note_time_windows(sheet, tempo)
 
         with self.connect() as conn:
             # A single very-low-confidence reading right at a note's boundary is not
@@ -838,6 +958,68 @@ class Database:
                 missed.add(index)
 
         return missed
+
+    def uncertain_notes(
+        self,
+        session_id: str,
+        sheet: dict[str, Any],
+        tempo: int,
+        note_index_filter: Optional[set[int]] = None,
+    ) -> set[int]:
+        """Note indices that were attempted -- something landed in the note's own time
+        window, so it is NOT in missed_notes -- but every reading in that window fell below
+        STATS_MIN_CONFIDENCE, the same bar note_results requires before it will call a note
+        correct or wrong. Today, before this existed, that gap note silently fell through
+        both missed_notes and note_results and was counted as correct by omission in
+        compute_session_stats (see that function's notes_correct comment, now updated) --
+        the exact "musician reads silence as approval" failure mode this fixes.
+
+        Deliberately the STRICT case only: ALL readings in the window below the bar, not
+        merely too few of them above it. A note with, say, 2 confident (>=STATS_MIN_CONFIDENCE)
+        readings but fewer than STATS_MIN_FRAMES (so still unjudged by note_results) does NOT
+        qualify here and is NOT fixed by this method -- it remains counted as correct by
+        omission, exactly as before. Flagged, not silently expanded past what was asked.
+
+        Mutually exclusive with missed_notes by construction: missed_notes requires EVERY
+        reading (if any) below PITCH_CONFIDENCE_MIN, and PITCH_CONFIDENCE_MIN <
+        STATS_MIN_CONFIDENCE, so a note already counted as missed can never also land here --
+        checked explicitly anyway (via the "frames existed in the window" requirement, since
+        a missed note by definition has none) rather than relying on that inequality alone.
+
+        A note whose window never happened yet because the session stopped early has no
+        pitch_data rows in it either, so it falls to "no frames existed" below and is left
+        alone, same as missed_notes leaves it to be counted as missed rather than invented a
+        third state for it -- this method only ever adds detail to notes that were otherwise
+        going to be silently miscounted as correct, never touches already-correct handling
+        of a session that just didn't reach that far.
+        """
+        windows = self._note_time_windows(sheet, tempo)
+
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT timestamp, confidence FROM pitch_data WHERE session_id=? ORDER BY timestamp",
+                (session_id,),
+            ).fetchall()
+
+        timestamps = [float(r["timestamp"]) for r in rows]
+        confidences = [float(r["confidence"]) for r in rows]
+
+        uncertain: set[int] = set()
+
+        for index, start, stop in windows:
+            if note_index_filter is not None and index not in note_index_filter:
+                continue
+
+            lo = bisect_left(timestamps, start)
+            hi = bisect_right(timestamps, stop)
+
+            if lo == hi:
+                continue  # no frames at all -- missed_notes' territory, not this method's.
+
+            if all(c < STATS_MIN_CONFIDENCE for c in confidences[lo:hi]):
+                uncertain.add(index)
+
+        return uncertain
 
     def notes_in_scope(
         self,
@@ -926,6 +1108,64 @@ class Database:
 
         return results
 
+    def insufficient_frame_notes(
+        self,
+        session_id: str,
+        note_index_filter: Optional[set[int]] = None,
+    ) -> set[int]:
+        """Item 4 of the feedback-states follow-up: instrumentation only, does NOT affect
+        pitch_accuracy. Note indices with SOME confident (>=STATS_MIN_CONFIDENCE) readings
+        but fewer than STATS_MIN_FRAMES of them -- the one remaining case (distinct from
+        uncertain_notes, which requires ALL readings below the confidence bar) where a note
+        still counts as correct with no real evidence either way, at db.py's note_results
+        "Notes with too few confident readings... are simply not judged" comment. Narrowing
+        uncertain_notes to the strict all-below-threshold case rather than also covering this
+        one was deliberate, not an oversight -- see uncertain_notes' own docstring -- but
+        deliberately leaving a gap open is only defensible with a number attached, not
+        asserted a priori. Exposed in stats as notes_insufficient_frames; whether it's common
+        enough to also need excluding is a decision from real session data, not from this
+        reasoning alone.
+
+        Shares note_results' exact query (same confidence filter) rather than a parallel
+        one that could drift from it -- this counts the SAME per-note frame lists
+        note_results itself discards via its own "continue" when there aren't enough."""
+        if note_index_filter is not None and len(note_index_filter) == 0:
+            return set()
+
+        filter_clause = ""
+        filter_params: tuple[Any, ...] = ()
+
+        if note_index_filter is not None:
+            placeholders = ",".join("?" for _ in note_index_filter)
+            filter_clause = f" AND note_index IN ({placeholders})"
+            filter_params = tuple(note_index_filter)
+
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT note_index, cent_diff
+                FROM pitch_data
+                WHERE session_id=?
+                  AND note_index IS NOT NULL
+                  AND cent_diff IS NOT NULL
+                  AND confidence >= ?
+                  {filter_clause}
+                """,
+                (session_id, STATS_MIN_CONFIDENCE, *filter_params),
+            ).fetchall()
+
+        per_note: dict[int, int] = {}
+
+        for row in rows:
+            index = int(row["note_index"])
+            per_note[index] = per_note.get(index, 0) + 1
+
+        return {
+            index
+            for index, count in per_note.items()
+            if 0 < count < STATS_MIN_FRAMES
+        }
+
     # ============================================================
     # SESSION STATISTICS
     # ============================================================
@@ -1003,7 +1243,11 @@ class Database:
         notes_total = 0
         notes_missed = 0
         notes_attempted = 0
+        notes_uncertain = 0
+        notes_insufficient_frames = 0
         notes_correct: Optional[int] = None
+        pitch_accuracy_lower_bound: Optional[float] = None
+        pitch_accuracy_upper_bound: Optional[float] = None
 
         if STATS_MODE != "frame" and sheet is not None:
             note_results = self.note_results(
@@ -1013,9 +1257,34 @@ class Database:
 
             scope = self.notes_in_scope(sheet, note_index_filter)
             missed = self.missed_notes(session_id, sheet, session["tempo"], note_index_filter)
+            uncertain_raw = self.uncertain_notes(session_id, sheet, session["tempo"], note_index_filter)
+            insufficient_raw = self.insufficient_frame_notes(session_id, note_index_filter)
+
+            # PRECEDENCE GUARD, found against a real session (tempo=93, heavily
+            # misaligned), not hypothesized: missed_notes/uncertain_notes attribute a frame
+            # by TIME-WINDOW overlap (any note_index at all counts), while note_results/
+            # insufficient_frame_notes attribute by the STORED note_index COLUMN -- the
+            # backend's own resolved index at frame-processing time (main.py), which can
+            # legitimately disagree with a note's freshly-recomputed nominal window on a
+            # session with enough timing drift. A real session had notes in BOTH missed
+            # (nothing in their own time window) AND wrong/uncertain (frames elsewhere
+            # tagged with that index) simultaneously -- 22 of them, one real case. That
+            # overlap already existed before this change and was already wrong (silently
+            # under-counting wrong_notes against missed), but it only started producing an
+            # IMPOSSIBLE negative notes_correct once uncertain was also subtracted. This is a
+            # pre-existing attribution-mechanism mismatch between two already-divergent
+            # functions, not something introduced today -- flagged as its own finding, not
+            # quietly patched over. The guard below prevents the impossible output: missed
+            # (the stronger, attribution-independent signal -- literally nothing in the
+            # window, from any source) wins any overlap, so the SAME index is never counted
+            # in more than one of missed/wrong/uncertain/insufficient.
+            uncertain = uncertain_raw - missed
+            insufficient = insufficient_raw - missed
 
             notes_total = len(scope)
             notes_missed = len(missed)
+            notes_uncertain = len(uncertain)
+            notes_insufficient_frames = len(insufficient)
             notes_attempted = notes_total - notes_missed
 
             # If no note had enough confident readings to judge (very quiet playing, or a
@@ -1024,20 +1293,52 @@ class Database:
             # no notes at all to begin with.
             if note_results or notes_missed:
                 wrong_notes = sum(
-                    1 for r in note_results.values() if r["wrong"]
+                    1 for index, r in note_results.items()
+                    if r["wrong"] and index not in missed
                 )
 
-                # A note that was attempted (something was heard) but never collected
-                # enough confident readings to judge (fewer than STATS_MIN_FRAMES) is
-                # neither in note_results nor in "missed" -- there is no evidence it was
-                # wrong, so it counts toward accuracy the same as a confirmed-correct note,
-                # not against it (see the design discussion this implements).
-                notes_correct = notes_total - notes_missed - wrong_notes
+                # Uncertain notes (see uncertain_notes: attempted, but every reading too
+                # unconfident to trust) are EXCLUDED from the accuracy ratio entirely --
+                # neither correct nor wrong, removed from both the numerator and the
+                # denominator -- rather than counted as correct by omission, which is what
+                # happened before uncertain_notes existed (that silently inflated the
+                # reported percentage; see this method's CHANGELOG note above
+                # notes_uncertain's docstring reference in uncertain_notes). This is
+                # DIFFERENT from how a missed note is treated: a missed note stays IN the
+                # denominator and is subtracted from the numerator, i.e. still counts
+                # against accuracy, unchanged from before -- only uncertain notes get the
+                # exclude-from-both treatment, on purpose, per the explicit design request
+                # behind this change.
+                scored_total = notes_total - notes_uncertain
+
+                notes_correct = scored_total - notes_missed - wrong_notes
 
                 pitch_accuracy = (
-                    notes_correct / notes_total if notes_total else 0.0
+                    notes_correct / scored_total if scored_total else 0.0
                 )
                 mistakes_count = wrong_notes
+
+                # Excluding uncertain notes removes the bias of counting them correct, but
+                # introduces a different one: low confidence often comes from unstable,
+                # breathy or clipped tone -- i.e. from exactly the notes most likely played
+                # badly, so dropping them can also flatter the result. The "reported" figure
+                # above is a point estimate between these two equally-defensible treatments
+                # of the same missing evidence, not a ground truth:
+                #   lower bound -- every uncertain note assumed WRONG (added to the
+                #                  denominator-only side, same treatment as a missed note).
+                #   upper bound -- every uncertain note assumed CORRECT (added to the
+                #                  numerator too, the pre-v2 behavior, over the full total).
+                # Both use the full notes_total as their denominator, not scored_total --
+                # that's what makes them bounds on the SAME quantity "reported" estimates,
+                # rather than ratios over a different population.
+                pitch_accuracy_lower_bound = (
+                    notes_correct / notes_total if notes_total else 0.0
+                )
+                pitch_accuracy_upper_bound = (
+                    (notes_correct + notes_uncertain) / notes_total
+                    if notes_total
+                    else 0.0
+                )
 
         # Timing drift is currently reserved for
         # onset/timing detection.
@@ -1052,8 +1353,20 @@ class Database:
             "notes_total": int(notes_total),
             "notes_missed": int(notes_missed),
             "notes_attempted": int(notes_attempted),
+            "notes_uncertain": int(notes_uncertain),
+            "notes_insufficient_frames": int(notes_insufficient_frames),
             "notes_correct": (
                 int(notes_correct) if notes_correct is not None else None
+            ),
+            "pitch_accuracy_lower_bound": (
+                float(pitch_accuracy_lower_bound)
+                if pitch_accuracy_lower_bound is not None
+                else None
+            ),
+            "pitch_accuracy_upper_bound": (
+                float(pitch_accuracy_upper_bound)
+                if pitch_accuracy_upper_bound is not None
+                else None
             ),
             "started_at": (
                 session["started_at"]

@@ -5,6 +5,13 @@ import { pct } from '../utils/pitchDisplay.js';
 
 const RECOMMENDED_LIMIT = 5;
 
+// When more than this share of the notes were missed (nothing heard) or
+// unscored (heard too faintly to judge), the result leads with that
+// instead of the percentage. Half is where "for most of this session"
+// becomes literally true, and where the accuracy figure says more about
+// what reached the microphone than about the playing.
+const MOSTLY_UNHEARD_SHARE = 0.5;
+
 function rangeToMeasures(start, end) {
   if (
     !Number.isFinite(start) ||
@@ -99,7 +106,7 @@ function PracticeCoachCard({ state, plan, onRetry, onPractice, onPreview }) {
 
           <p className="mt-2.5 text-xs text-slate-400">
             Suggested tempo for these measures:{' '}
-            <span className="font-semibold text-white">{plan.suggested_tempo} BPM</span>
+            <span className="font-semibold text-ink-strong">{plan.suggested_tempo} BPM</span>
           </p>
 
           {plan.encouragement && (
@@ -157,6 +164,9 @@ export default function PracticeResultModal({
   totalMeasures,
   onClose,
   onStartTargetedPractice,
+  isRangeSession = false,
+  endedEarly = false,
+  wasPaused = false,
 }) {
   const setPreviewMeasures = useMaistroStore(
     (state) => state.setPreviewMeasures,
@@ -330,6 +340,16 @@ export default function PracticeResultModal({
     rangeToMeasures(Number(rangeStart), Number(rangeEnd)),
   );
 
+  const unheardNotes =
+    (stats.notes_missed ?? 0) + (stats.notes_uncertain ?? 0);
+
+  // Never for a measure-range session: its stats count every note
+  // outside the range as missed, so the share says nothing about the mic.
+  const mostlyUnheard =
+    !isRangeSession &&
+    stats.notes_total > 0 &&
+    unheardNotes / stats.notes_total > MOSTLY_UNHEARD_SHARE;
+
   // Wide two-column panel: results and next-practice choices on the left, the Practice
   // Coach (the longest text) on the right, so everything fits without scrolling on the
   // 10-inch touchscreen and laptop screens. It stacks into one column on narrow screens.
@@ -349,22 +369,74 @@ export default function PracticeResultModal({
         aria-label="Practice Result"
       >
         <div className="flex-1 overflow-y-auto p-5 [@media(max-height:640px)]:p-4">
-          <h3 className="mb-3 text-base font-semibold text-white [@media(max-height:640px)]:mb-2">
+          <h3 className="mb-3 text-base font-semibold text-ink-strong [@media(max-height:640px)]:mb-2">
             Practice Result
           </h3>
 
           <div className="grid gap-4 md:grid-cols-5">
             {/* Results and next-practice choices */}
             <div className="flex min-w-0 flex-col gap-4 md:col-span-2 [@media(max-height:640px)]:gap-3">
-              <div className="rounded-xl border border-emerald-400/20 bg-emerald-500/5 p-4">
+              <div
+                className={`rounded-xl border p-4 ${mostlyUnheard
+                  ? 'border-amber-400/30 bg-amber-500/10'
+                  : 'border-emerald-400/20 bg-emerald-500/5'
+                  }`}
+              >
+                {mostlyUnheard && (
+                  <div className="mb-3 border-b border-amber-400/20 pb-3">
+                    <p className="text-base font-semibold leading-snug text-ink-strong">
+                      MAIstro couldn&apos;t hear your instrument for most of
+                      this session
+                    </p>
+
+                    <p className="mt-1.5 text-xs text-slate-300">
+                      {unheardNotes} of {stats.notes_total} notes were missed
+                      or too faint to score. Check that your microphone is
+                      connected, allowed to record and close to your
+                      instrument.
+                    </p>
+
+                    {(endedEarly || wasPaused) && (
+                      <p className="mt-1.5 text-xs text-slate-300">
+                        This count can also include notes you didn&apos;t reach
+                        before stopping, or notes affected by a pause.
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between">
-                  <span className="text-sm text-slate-300">
+                  <span
+                    className={mostlyUnheard ? 'text-xs text-slate-400' : 'text-sm text-slate-300'}
+                  >
                     Overall Accuracy
                   </span>
-                  <span className="text-2xl font-bold text-emerald-300">
+                  <span
+                    className={mostlyUnheard
+                      ? 'text-sm font-medium text-slate-300'
+                      : 'text-2xl font-bold text-emerald-300'}
+                  >
                     {pct(stats.pitch_accuracy)}
                   </span>
                 </div>
+
+                {/* The reported figure is a point estimate between two equally-defensible
+                    treatments of an unscored note (counted wrong vs. counted correct),
+                    not a ground truth -- shown as a bound, not just a point, with the
+                    unscored count that makes the gap between them meaningful. */}
+                {stats.notes_uncertain > 0 && (
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    {stats.notes_uncertain} of {stats.notes_total} notes unscored
+                    {stats.pitch_accuracy_lower_bound != null &&
+                      stats.pitch_accuracy_upper_bound != null && (
+                        <>
+                          {' '}
+                          · range {pct(stats.pitch_accuracy_lower_bound)}–
+                          {pct(stats.pitch_accuracy_upper_bound)}
+                        </>
+                      )}
+                  </p>
+                )}
 
                 <p className="mt-1 text-xs text-slate-400">
                   {stats.mistakes_count ?? 0} mistakes
@@ -387,7 +459,7 @@ export default function PracticeResultModal({
                   <dl className="mt-3 flex justify-between gap-4 border-t border-emerald-400/10 pt-3 text-xs">
                     <div>
                       <dt className="text-slate-400">Correct Attempted Notes</dt>
-                      <dd className="mt-0.5 font-semibold text-white">
+                      <dd className="mt-0.5 font-semibold text-ink-strong">
                         {stats.notes_correct} out of {stats.notes_attempted}
                       </dd>
                     </div>
@@ -409,7 +481,9 @@ export default function PracticeResultModal({
 
                 {difficultMeasures.length === 0 ? (
                   <p className="text-xs text-slate-400">
-                    No particularly difficult measures — nice work.
+                    {mostlyUnheard
+                      ? 'Not enough was heard to pick out difficult measures.'
+                      : 'No particularly difficult measures — nice work.'}
                   </p>
                 ) : (
                   <ul className="flex flex-wrap gap-1.5">
@@ -446,10 +520,16 @@ export default function PracticeResultModal({
                         onMouseEnter={() =>
                           setPreviewMeasures(recommendedMeasures)
                         }
-                        className="rounded-lg bg-indigo-500 px-3.5 py-2.5 text-left text-sm font-semibold text-white transition hover:bg-indigo-400 active:bg-indigo-600"
+                        className="maistro-solid-btn rounded-lg bg-indigo-500 px-3.5 py-2.5 text-left text-sm font-semibold text-on-indigo transition hover:bg-fillHover-indigo active:scale-[0.98]"
                       >
                         Practice recommended measures
-                        <span className="mt-0.5 block text-xs font-normal text-indigo-100/80">
+                        {/* text-on-indigo, full opacity -- not /80: see
+                            DisplaySettingsPanel.jsx's matching hint.
+                            on-indigo's margin over the real indigo-500
+                            fill is already thin in two theme/mode
+                            combos, and any opacity below 100% drops
+                            both under AA. */}
+                        <span className="mt-0.5 block text-xs font-normal text-on-indigo">
                           {recommendedMeasures
                             .map((m) => `Measure ${m}`)
                             .join(', ')}
@@ -516,7 +596,12 @@ export default function PracticeResultModal({
                             aria-pressed={selected}
                             className={`rounded-md py-1 text-xs font-medium transition ${
                               selected
-                                ? 'bg-indigo-500 text-white ring-1 ring-inset ring-indigo-300'
+                                // ring-white/60, not ring-indigo-300: this ring sits ON the
+                                // solid bg-indigo-500 button itself, same collision as the
+                                // text-indigo-100/80 hint fixed elsewhere -- indigo-300
+                                // inverts to a dark color in light mode, which would make
+                                // the ring nearly invisible against this same indigo-500 fill.
+                                ? 'bg-indigo-500 text-on-indigo ring-1 ring-inset ring-white/60'
                                 : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 active:bg-slate-600'
                             }`}
                           >
@@ -542,7 +627,7 @@ export default function PracticeResultModal({
                             setRangeStart(event.target.value)
                           }
                           placeholder="e.g. 5"
-                          className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                          className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-ink-strong placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
                         />
                       </label>
 
@@ -561,7 +646,7 @@ export default function PracticeResultModal({
                             setRangeEnd(event.target.value)
                           }
                           placeholder="e.g. 10"
-                          className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
+                          className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-ink-strong placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none focus:ring-1 focus:ring-indigo-400"
                         />
                       </label>
                     </div>
@@ -598,7 +683,7 @@ export default function PracticeResultModal({
                           ? confirmManualMeasures
                           : confirmRange
                       }
-                      className="rounded-lg bg-indigo-500 px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="maistro-solid-btn rounded-lg bg-indigo-500 px-3.5 py-2 text-sm font-semibold text-on-indigo transition hover:bg-fillHover-indigo disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       Start Practice
                     </button>

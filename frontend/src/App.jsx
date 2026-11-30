@@ -16,7 +16,7 @@ function SheetMetadataCard() {
     <section className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/70 bg-slate-900/50 px-4 py-2 text-sm">
       <div className="flex min-w-0 items-center gap-2">
         <span
-          className="max-w-[220px] truncate font-medium text-white"
+          className="max-w-[220px] truncate font-medium text-ink-strong"
           title={sheet.filename}
         >
           {sheet.filename}

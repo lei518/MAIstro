@@ -4,6 +4,34 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>MAIstro</title>
+    <script>
+      // Applies the saved theme/color-vision preference before first
+      // paint, so there's no flash of the default (dark) theme on
+      // load. Duplicates a couple of constants from
+      // src/utils/themePreferences.js on purpose -- that module can't
+      // be imported here, since this has to run before any JS module
+      // loads. Keep the storage keys and valid-value lists in sync
+      // with that file if either changes.
+      (function () {
+        try {
+          var theme = localStorage.getItem('maistro-theme');
+          if (['dark', 'light', 'high-contrast'].indexOf(theme) === -1) {
+            theme = 'dark';
+          }
+
+          var colorVision = localStorage.getItem('maistro-color-vision');
+          if (['default', 'colorblind-safe'].indexOf(colorVision) === -1) {
+            colorVision = 'default';
+          }
+
+          document.documentElement.setAttribute('data-theme', theme);
+          document.documentElement.setAttribute('data-color-vision', colorVision);
+        } catch (e) {
+          // Storage unavailable -- index.css's :root default (dark,
+          // default color vision) already covers this case.
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

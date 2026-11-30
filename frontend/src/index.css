@@ -2,10 +2,407 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ============================================================
+   THEME + COLOR-VISION TOKENS
+   Theme switched via data-theme="light|dark|high-contrast" on
+   <html> (default: dark, matching the app's original look);
+   color-vision mode switched independently via
+   data-color-vision="default|colorblind-safe" on <html>. See
+   store.js (theme/colorVisionMode) for how these attributes get
+   set, and tailwind.config.js for how slate/rose/amber/emerald/
+   sky/indigo are redefined to read these variables -- every
+   existing bg-slate-900, text-emerald-300, border-rose-400/20 etc.
+   className across the app re-themes automatically; no className
+   changes were needed for this.
+
+   RGB triplets (space-separated, not hex) so Tailwind's opacity
+   modifiers (bg-slate-900/95, bg-indigo-500/[0.06], etc.) keep
+   working exactly as before.
+
+   Values were generated and checked with small scripts (WCAG 2.1
+   contrast ratios computed from real relative luminance, plus a
+   deuteranopia/protanopia simulation + CIELAB distance check for
+   the colorblind-safe palette) rather than chosen by eye. Default
+   color-vision + dark theme uses Tailwind's real, unmodified
+   palette values, so that combination (today's only configuration)
+   is pixel-identical to before. Every other theme/mode is new and
+   was tuned specifically to pass AA (and, for high-contrast, AAA)
+   against its own background -- see the shade-500 and shade-600
+   comments below for the two places a flat hue/lightness formula
+   didn't clear AA and was manually adjusted.
+   ============================================================ */
+
+:root, [data-theme="dark"] {
+  --slate-200: 226 232 240;
+  --slate-300: 203 213 225;
+  --slate-400: 148 163 184;
+  /* Lightened from Tailwind's real slate-500 (100 112 139, L=0.47):
+     measured at only 3.75:1 against bg-slate-900 (below AA's 4.5:1),
+     and text-slate-500 is this app's single most-used text shade
+     (secondary labels, not pure decoration) -- a small, disclosed
+     exception to "pixel-identical to today."
+
+     text-slate-600/700 were NOT bumped the same way. An audit of
+     every actual use of these two shades (not just an assumption)
+     found the honest split: App.jsx's "·" stat separators and
+     Sidebar.jsx's disabled "coming soon" utility icon are genuinely
+     decorative/inactive. Six other uses that were originally left at
+     this dim shade were NOT exempt -- the live Hz pitch readout in
+     Controls.jsx, SheetFolder.jsx's sheet count and "No files yet."
+     message, and Header.jsx's tagline and session id -- and have
+     since been moved to text-slate-500, which does clear AA.
+
+     Two shades are held below AA by design, used only for the
+     inter-item separator glyphs and for inactive controls, which
+     WCAG 2.1 SC 1.4.3 exempts as incidental. The low-contrast
+     borders (border-slate-700/800 below) are exempt under SC 1.4.11
+     as decorative dividers rather than component boundaries.
+
+     This declaration was found MISSING entirely while rebuilding the
+     verification script (var(--slate-500) undefined makes the whole
+     rgb() invalid, so text-slate-500 silently inherited whatever
+     color surrounded it in dark mode -- today's default theme).
+     Restored, then lightened a second notch beyond the originally
+     recorded 119 130 156: that value only cleared AA against the
+     plain page background, but several real call sites render this
+     shade on a bg-slate-800 panel (#1e293b), where it measured only
+     3.80:1. 140 149 171 clears both: 4.88:1 on that panel, 5.95:1 on
+     the plain page. */
+  --slate-500: 140 149 171;
+  --slate-600: 71 85 105;
+  --slate-700: 51 65 85;
+  --slate-800: 30 41 59;
+  --slate-900: 15 23 42;
+  --slate-950: 2 6 23;
+  /* text-ink-strong: the theme-aware replacement for literal
+     text-white on headings/values that sit directly on the page or
+     panel background (not on a solid colored button/badge, which
+     stays literal text-white since that stays legible in every
+     theme regardless). See tailwind.config.js for the `ink` color
+     family and DEFECT 2 in the remediation notes for the className
+     pass that moved ~45 instances over to this. */
+  --ink-strong: 255 255 255;
+  --rose-100: 255 228 230;
+  --rose-200: 254 205 211;
+  --rose-300: 253 164 175;
+  --rose-400: 251 113 133;
+  --rose-500: 244 63 94;
+  --rose-600: 225 29 72;
+  --rose-950: 76 5 25;
+  --amber-100: 254 243 199;
+  --amber-200: 253 230 138;
+  --amber-300: 252 211 77;
+  --amber-400: 251 191 36;
+  --amber-500: 245 158 11;
+  --amber-600: 217 119 6;
+  --amber-950: 69 26 3;
+  --emerald-100: 209 250 229;
+  --emerald-200: 167 243 208;
+  --emerald-300: 110 231 183;
+  --emerald-400: 52 211 153;
+  --emerald-500: 16 185 129;
+  --emerald-600: 5 150 105;
+  --emerald-950: 2 44 34;
+  --sky-100: 224 242 254;
+  --sky-200: 186 230 253;
+  --sky-300: 125 211 252;
+  --sky-400: 56 189 248;
+  --sky-500: 14 165 233;
+  --sky-600: 2 132 199;
+  --sky-950: 8 47 73;
+  --indigo-100: 224 231 255;
+  --indigo-200: 199 210 254;
+  --indigo-300: 165 180 252;
+  --indigo-400: 129 140 248;
+  --indigo-500: 99 102 241;
+  --indigo-600: 79 70 229;
+  --indigo-950: 30 27 75;
+}
+
+[data-theme="light"] {
+  --slate-200: 15 21 29;
+  --slate-300: 30 40 52;
+  --slate-400: 71 86 107;
+  /* Same AA fix as dark's slate-500 above, mirrored for a light
+     background. The rebuilt verification script (which resolves each
+     text color against the real nested/tinted panel background it
+     renders on, not just the page) found this shade still failed AA
+     against several of those real panels -- as low as 3.74:1 on
+     SheetLibrary.jsx's sheet-count panel -- even though it passed
+     against the plain page background it was originally checked
+     against. Darkened further (same hue/saturation) to clear AA
+     against the worst of those real backgrounds too: 4.98:1 on
+     SheetLibrary's panel, 6.01:1 on the plain page. */
+  --slate-500: 84 93 115;
+  --slate-600: 148 163 184;
+  --slate-700: 203 213 225;
+  --slate-800: 226 232 240;
+  --slate-900: 241 245 249;
+  --slate-950: 248 250 252;
+  --ink-strong: 15 21 29;
+  --rose-100: 252 232 235;
+  --rose-200: 249 200 208;
+  --rose-300: 242 136 153;
+  --rose-400: 235 71 99;
+  --rose-500: 211 23 55;
+  --rose-600: 119 13 31;
+  --rose-950: 83 9 21;
+  --amber-100: 252 245 232;
+  --amber-200: 249 231 200;
+  --amber-300: 242 203 136;
+  --amber-400: 235 175 71;
+  --amber-500: 211 142 23;
+  --amber-600: 119 80 13;
+  --amber-950: 83 56 9;
+  --emerald-100: 232 252 246;
+  --emerald-200: 200 249 233;
+  --emerald-300: 136 242 206;
+  --emerald-400: 71 235 180;
+  --emerald-500: 23 211 149;
+  --emerald-600: 13 119 84;
+  --emerald-950: 9 83 58;
+  --sky-100: 232 246 252;
+  --sky-200: 200 233 249;
+  --sky-300: 136 208 242;
+  --sky-400: 71 183 235;
+  --sky-500: 23 152 211;
+  --sky-600: 13 86 119;
+  --sky-950: 9 59 83;
+  --indigo-100: 232 232 252;
+  --indigo-200: 200 201 249;
+  --indigo-300: 136 137 242;
+  --indigo-400: 71 74 235;
+  --indigo-500: 23 27 211;
+  --indigo-600: 13 15 119;
+  --indigo-950: 9 10 83;
+}
+
+[data-theme="high-contrast"] {
+  --slate-200: 255 255 255;
+  --slate-300: 244 244 245;
+  --slate-400: 212 212 216;
+  /* Targets AAA (7:1), not just AA, since high-contrast's whole
+     purpose is maximum legibility -- measured at exactly 7.00:1. */
+  --slate-500: 140 149 171;
+  --slate-600: 82 82 91;
+  --slate-700: 63 63 70;
+  --slate-800: 10 10 10;
+  --slate-900: 0 0 0;
+  --slate-950: 0 0 0;
+  --ink-strong: 255 255 255;
+  --rose-100: 254 230 234;
+  --rose-200: 254 205 213;
+  --rose-300: 252 156 172;
+  --rose-400: 251 96 122;
+  --rose-500: 209 5 39;
+  --rose-600: 159 4 30;
+  --rose-950: 70 2 13;
+  --amber-100: 254 245 230;
+  --amber-200: 254 236 205;
+  --amber-300: 252 217 156;
+  --amber-400: 251 194 96;
+  --amber-500: 209 134 5;
+  --amber-600: 159 102 4;
+  --amber-950: 70 45 2;
+  --emerald-100: 230 254 246;
+  --emerald-200: 205 254 238;
+  --emerald-300: 156 252 220;
+  --emerald-400: 96 251 199;
+  --emerald-500: 5 209 141;
+  --emerald-600: 4 159 107;
+  --emerald-950: 2 70 47;
+  --sky-100: 230 247 254;
+  --sky-200: 205 238 254;
+  --sky-300: 156 222 252;
+  --sky-400: 96 202 251;
+  --sky-500: 5 144 209;
+  --sky-600: 4 110 159;
+  --sky-950: 2 48 70;
+  --indigo-100: 230 231 254;
+  --indigo-200: 205 206 254;
+  --indigo-300: 156 157 252;
+  --indigo-400: 96 98 251;
+  --indigo-500: 5 9 209;
+  --indigo-600: 4 7 159;
+  --indigo-950: 2 3 70;
+}
+
+/* Colorblind-safe palette (Okabe-Ito derived) -- layers on top of
+   each theme's existing variables, overriding only the 5 SEMANTIC
+   roles (slate/gray stays untouched; grayscale carries no hue to
+   confuse). accent is deliberately a magenta/purple, not a second
+   blue, specifically so it stays visually distinct from info (a
+   cyan-blue) under deuteranopia/protanopia -- verified via CVD
+   simulation + CIELAB distance, not assumed from the hex values
+   alone (ΔE 28-59 across all 3 themes, both forms of red-green CVD;
+   a difference below ~2.3 is roughly the threshold of being
+   noticeable at all, so this clears it with a wide margin). wrong
+   vs. out-of-tune stay closer together under deuteranopia (ΔE as
+   low as ~12) -- that pairing relies on the non-color shape glyph
+   (see .maistro-glyph below) as its primary signal, not color, by
+   design. */
+[data-theme="dark"][data-color-vision="colorblind-safe"] {
+  --rose-100: 253 237 227;
+  --rose-200: 250 216 194;
+  --rose-300: 247 189 151;
+  --rose-400: 243 160 104;
+  --rose-500: 239 130 57;
+  --rose-600: 236 106 19;
+  --rose-950: 94 42 8;
+  --amber-100: 253 244 227;
+  --amber-200: 250 232 194;
+  --amber-300: 247 216 151;
+  --amber-400: 243 199 104;
+  --amber-500: 239 181 57;
+  --amber-600: 236 167 19;
+  --amber-950: 94 67 8;
+  --emerald-100: 227 253 246;
+  --emerald-200: 194 250 235;
+  --emerald-300: 151 247 221;
+  --emerald-400: 104 243 206;
+  --emerald-500: 57 239 190;
+  --emerald-600: 19 236 178;
+  --emerald-950: 8 94 71;
+  --sky-100: 227 244 253;
+  --sky-200: 194 230 250;
+  --sky-300: 151 213 247;
+  --sky-400: 104 194 243;
+  --sky-500: 57 175 239;
+  --sky-600: 19 160 236;
+  --sky-950: 8 64 94;
+  --indigo-100: 253 227 240;
+  --indigo-200: 250 194 222;
+  --indigo-300: 247 151 199;
+  --indigo-400: 243 104 173;
+  --indigo-500: 239 57 148;
+  --indigo-600: 236 19 128;
+  --indigo-950: 94 8 51;
+}
+
+[data-theme="light"][data-color-vision="colorblind-safe"] {
+  --rose-100: 252 240 232;
+  --rose-200: 249 220 200;
+  --rose-300: 242 178 136;
+  --rose-400: 235 137 71;
+  --rose-500: 211 99 23;
+  --rose-600: 119 56 13;
+  --rose-950: 83 39 9;
+  --amber-100: 252 246 232;
+  --amber-200: 249 233 200;
+  --amber-300: 242 208 136;
+  --amber-400: 235 183 71;
+  --amber-500: 211 152 23;
+  --amber-600: 119 86 13;
+  --amber-950: 83 59 9;
+  --emerald-100: 232 252 247;
+  --emerald-200: 200 249 236;
+  --emerald-300: 136 242 213;
+  --emerald-400: 71 235 191;
+  --emerald-500: 23 211 161;
+  --emerald-600: 13 119 91;
+  --emerald-950: 9 83 63;
+  --sky-100: 232 245 252;
+  --sky-200: 200 232 249;
+  --sky-300: 136 205 242;
+  --sky-400: 71 177 235;
+  --sky-500: 23 145 211;
+  --sky-600: 13 82 119;
+  --sky-950: 9 57 83;
+  --indigo-100: 252 232 242;
+  --indigo-200: 249 200 224;
+  --indigo-300: 242 136 189;
+  --indigo-400: 235 71 153;
+  --indigo-500: 211 23 117;
+  --indigo-600: 119 13 66;
+  --indigo-950: 83 9 46;
+}
+
+[data-theme="high-contrast"][data-color-vision="colorblind-safe"] {
+  --rose-100: 254 240 230;
+  --rose-200: 254 225 205;
+  --rose-300: 252 194 156;
+  --rose-400: 251 158 96;
+  --rose-500: 209 87 5;
+  --rose-600: 159 66 4;
+  --rose-950: 70 29 2;
+  --amber-100: 254 247 230;
+  --amber-200: 254 238 205;
+  --amber-300: 252 222 156;
+  --amber-400: 251 202 96;
+  --amber-500: 209 144 5;
+  --amber-600: 159 110 4;
+  --amber-950: 70 48 2;
+  --emerald-100: 230 254 248;
+  --emerald-200: 205 254 241;
+  --emerald-300: 156 252 227;
+  --emerald-400: 96 251 210;
+  --emerald-500: 5 209 155;
+  --emerald-600: 4 159 118;
+  --emerald-950: 2 70 52;
+  --sky-100: 230 246 254;
+  --sky-200: 205 237 254;
+  --sky-300: 156 219 252;
+  --sky-400: 96 197 251;
+  --sky-500: 5 138 209;
+  --sky-600: 4 105 159;
+  --sky-950: 2 46 70;
+  --indigo-100: 254 230 242;
+  --indigo-200: 254 205 230;
+  --indigo-300: 252 156 204;
+  --indigo-400: 251 96 173;
+  --indigo-500: 209 5 107;
+  --indigo-600: 159 4 82;
+  --indigo-950: 70 2 36;
+}
+
+/* Light theme: shades 100-300 are the on-surface TEXT band, so they invert
+   with the theme. Shades 400-600 are the fill/border band and do NOT invert.
+   Every value below clears WCAG AA at the lowest opacity it is rendered at in
+   src/ (/70 for 100 and 200, /80 for 300) and AAA at full opacity. */
+[data-theme="light"] {
+  --rose-100: 69 8 18;
+  --rose-200: 112 12 29;
+  --rose-300: 161 18 42;
+  --amber-100: 23 15 3;
+  --amber-200: 53 36 6;
+  --amber-300: 101 68 11;
+  --emerald-100: 3 23 16;
+  --emerald-200: 4 39 27;
+  --emerald-300: 10 87 61;
+  --sky-100: 3 16 23;
+  --sky-200: 7 46 64;
+  --sky-300: 12 81 112;
+  --indigo-100: 13 15 119;
+  --indigo-200: 18 21 163;
+  --indigo-300: 23 27 211;
+  --indigo-950: 231 231 249; /* deep-surface anchor: App.jsx:112 gradient end */
+}
+
+[data-theme="light"][data-color-vision="colorblind-safe"] {
+  --rose-100: 28 13 3;
+  --rose-200: 71 33 8;
+  --rose-300: 119 56 13;
+  --amber-100: 23 16 3;
+  --amber-200: 50 36 6;
+  --amber-300: 99 71 11;
+  --emerald-100: 3 23 18;
+  --emerald-200: 4 39 30;
+  --emerald-300: 10 87 67;
+  --sky-100: 3 16 23;
+  --sky-200: 7 46 67;
+  --sky-300: 13 79 115;
+  --indigo-100: 64 7 36;
+  --indigo-200: 108 12 60;
+  --indigo-300: 156 17 87;
+}
+
 :root {
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  background: #0f172a;
-  color: #e2e8f0;
+}
+
+body {
+  background: rgb(var(--slate-900));
+  color: rgb(var(--slate-200));
 }
 
 body {
@@ -14,6 +411,11 @@ body {
   min-height: 100vh;
 }
 
+/* Interactive-state delta exemption (DEFECT 7, step 3): this reduces
+   ink-vs-fill contrast on every disabled button in the app --
+   documented here so it isn't mistaken for a surprise later. WCAG
+   1.4.3/1.4.11 exempt inactive UI components outright, the same
+   basis as the two incidental text-slate-600/700 exemptions. */
 button:disabled {
   cursor: not-allowed;
   opacity: 0.55;
@@ -42,19 +444,293 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Wrong-note marking during a practice session — see ScoreViewer.jsx
-   applyNoteVerdicts. Rose palette matches FeedbackOverlay.jsx's
-   mistake styling (rose-500 fill, rose-600 stroke). Only wrong notes
-   are painted; correct notes are left at their default color. */
-.maistro-note-wrong path {
-  fill: #f43f5e;
-  stroke: #e11d48;
+/* Note ink. The score canvas is bg-white in every theme
+   (ScoreViewer.jsx:1996) and OSMD's own rendering doesn't change
+   with the app theme either, so note verdict colors must be
+   measured against white, not against the theme background --
+   reusing the theme-crossed rose/amber tokens was wrong on exactly
+   that point, independent of anything else about those tokens.
+   These vary by color-vision mode only, not by theme. Default
+   values keep a red/amber-ish distinction close to the original
+   look; colorblind-safe swaps to a dark orange vs. dark cerulean
+   pair (CIELAB dE 67.6 under protanopia, 82.9 under deuteranopia --
+   both comfortably ahead of the ~15 "clearly distinguishable"
+   margin, unlike the previous same-hue-family rose/amber pairing).
+   Checked against the OSMD cursor (#2563eb, ScoreViewer.jsx
+   CURSOR_OPTIONS) and the neon practice indicator's sky-400 glow:
+   both stay well clear of either note-ink pair (dE 41-94) under
+   full CVD simulation, so neither is ever mistakable for a verdict
+   color. */
+:root {
+  --note-wrong-ink: 190 18 60; /* 6.29:1 on white */
+  --note-wrong-stroke: 127 12 40; /* 10.58:1 on white */
+  --note-out-of-tune-ink: 146 64 14; /* 7.09:1 on white */
+  --note-out-of-tune-stroke: 95 42 9; /* 11.53:1 on white */
+  /* Uncertain means NO verdict -- it must not borrow red, amber, blue or
+     green (any of those would read as a verdict this mark explicitly
+     isn't making), so this is the one note-ink variable that does NOT
+     vary by color-vision mode: grey has no hue to need a CVD-safe
+     alternative to. A note marking is still a graphical object required
+     to understand the content (same basis the wrong/out-of-tune ink was
+     held to 3:1 for), so this clears that bar same as they do, just with
+     a much smaller margin by design -- 4.19:1 on white, 5.01:1 against
+     the black notation ink -- so it still visibly recedes next to a
+     verdict mark without dropping below the floor a graphical object
+     needs to be found at all. */
+  --note-uncertain-stroke: 118 124 136;
+}
+
+[data-color-vision="colorblind-safe"] {
+  --note-wrong-ink: 178 58 0; /* 6.00:1 on white; dE 67.6 protanopia / 82.9 deuteranopia vs. out-of-tune below */
+  --note-wrong-stroke: 122 40 0; /* 9.85:1 on white */
+  --note-out-of-tune-ink: 0 85 122; /* 8.14:1 on white */
+  --note-out-of-tune-stroke: 0 59 85; /* 11.95:1 on white */
+}
+
+/* Verdict marking during a practice session — see ScoreViewer.jsx
+   applyNoteVerdicts / flushPendingVerdictPaints, which write a single
+   data-verdict attribute instead of toggling multiple classes (one
+   attribute write replaces what used to be two classList.toggle
+   calls per element -- a net REDUCTION in hot-path work even though
+   there are now four verdict values instead of two). Only a note
+   with a verdict is painted; a correct note is left at its default
+   color. Carries a second, non-color signal (stroke-dasharray + a
+   heavier stroke-width for wrong/out-of-tune) so the color tiers
+   aren't distinguishable by color alone, and a still-stronger
+   shape-based signal (the × / triangle glyph, colorblind-safe mode
+   only) is driven by the same attribute on a separate glyph group --
+   see the glyph rules below. */
+[data-verdict="wrong"] path {
+  fill: rgb(var(--note-wrong-ink));
+  stroke: rgb(var(--note-wrong-stroke));
+  stroke-width: 1.5px;
 }
 
 /* Out-of-tune: the right note, played more than 50 but not more than 100 cents off pitch
-   (see PITCH_WRONG_NOTE_CENTS in backend/settings.py) -- a softer signal than a wrong note,
-   so it gets a milder, amber color rather than the same red as a genuine mistake. */
-.maistro-note-out-of-tune path {
-  fill: #f59e0b;
-  stroke: #d97706;
+   (see PITCH_WRONG_NOTE_CENTS in backend/settings.py) -- a softer signal than a wrong note.
+   Dashed stroke (vs. wrong's solid heavier one) is the redundant non-color cue. Sharp
+   (out_of_tune_high) and flat (out_of_tune_low) share the identical amber ink -- direction
+   is deliberately NOT color-coded (that would mean verifying a second colorblind-safe pair
+   for no real benefit); the glyph's triangle direction below is the only distinguishing
+   signal, which keeps the whole split colorblind-safe for free. */
+[data-verdict="out_of_tune_high"] path,
+[data-verdict="out_of_tune_low"] path {
+  fill: rgb(var(--note-out-of-tune-ink));
+  stroke: rgb(var(--note-out-of-tune-stroke));
+  stroke-width: 1.25px;
+  stroke-dasharray: 2 1.5;
+}
+
+/* Uncertain: a note that was attempted but every reading was too low-confidence to trust
+   (see Controls.jsx finalizeUncertainVerdict / backend db.py uncertain_notes) -- NOT a
+   mistake, so the FILL stays the note's own normal color at reduced opacity (pale, so it
+   still recedes next to an actual verdict), not a new hue. The STROKE is what has to clear
+   3:1 -- a note marking is a graphical object required to understand the content, the same
+   standard the wrong/out-of-tune ink was held to, so "uncertain" doesn't get a pass on it
+   just because it's not red or amber. Grey (--note-uncertain-stroke, defined once above,
+   not per color-vision mode) rather than currentColor specifically because grey carries no
+   hue to misread as a verdict. */
+[data-verdict="uncertain"] path {
+  fill-opacity: 0.35;
+  stroke: rgb(var(--note-uncertain-stroke));
+  stroke-width: 1px;
+  stroke-dasharray: 2 2;
+}
+
+/* Shape glyphs: a × for a wrong note, a triangle for out-of-tune --
+   pointing up for sharp/high, down for flat/low (same polygon,
+   flipped via CSS, not a second shape) — see ScoreViewer.jsx
+   buildNoteGlyphOverlay. The note-ink pair above clears CVD
+   distinctness with a wide margin (dE 67.6 protanopia / 82.9
+   deuteranopia in colorblind-safe mode), but this stays as a
+   deliberate second, color-independent signal for an accessibility
+   feature rather than being removed now that color alone would pass
+   -- hidden in every other mode specifically because color already
+   does the job there without it. Hidden entirely outside
+   colorblind-safe mode, and hidden by default even inside it until
+   its own data-verdict attribute names a visible shape (see
+   applyNoteVerdicts / flushPendingVerdictPaints — that write runs
+   unconditionally regardless of mode; only the CSS here decides
+   whether it's ever actually painted). Uses the same note-ink
+   variables as the notes themselves, not the theme-crossed
+   rose/amber tokens -- the glyphs sit on the same theme-invariant
+   white canvas, so their color can't depend on theme either.
+   'uncertain' gets no glyph here -- it has no color to supplement in
+   the first place, see the note-ink rule above. */
+.maistro-glyph > * {
+  display: none;
+}
+
+[data-color-vision="colorblind-safe"] .maistro-glyph[data-verdict="wrong"] .glyph-x {
+  display: block;
+}
+
+[data-color-vision="colorblind-safe"] .maistro-glyph[data-verdict="out_of_tune_high"] .glyph-triangle,
+[data-color-vision="colorblind-safe"] .maistro-glyph[data-verdict="out_of_tune_low"] .glyph-triangle {
+  display: block;
+}
+
+[data-color-vision="colorblind-safe"] .maistro-glyph[data-verdict="out_of_tune_low"] .glyph-triangle {
+  transform: scaleY(-1);
+}
+
+.glyph-x {
+  stroke: rgb(var(--note-wrong-stroke));
+}
+
+.glyph-triangle {
+  fill: rgb(var(--note-out-of-tune-stroke));
+}
+
+/* ============================================================
+   ON-FILL INK (DEFECT 6)
+   text-white on a solid bg-{family}-500 button was never actually
+   verified as its own role -- bg-{family}-500 had only been checked
+   as a 10% tint source (bg-rose-500/10 etc.). Verification against
+   the real -500 fill found it failing AA in most families, in every
+   theme, and -- this is the part that matters -- WORSE under
+   colorblind-safe than under default in the same theme (e.g.
+   high-contrast indigo 10.68:1 -> 5.32:1, dark emerald 2.54:1 ->
+   1.47:1): switching the accessibility mode on made this specific
+   signal harder to read, the same regression shape as the note-ink
+   defect. Fixed the same way: a token, not a guess, verified against
+   the fill it actually renders on, in every theme/mode combination
+   (30 total, all >= 4.50:1) -- see fix-slate500.mjs's sibling
+   verify-on-tokens.mjs for the independent re-check. Fills
+   themselves are untouched (byte-identical dark mode holds); only
+   the ink on top of them changes. Applied as text-on-{family} in
+   place of literal text-white -- see tailwind.config.js's `on`
+   color family. */
+:root, [data-theme="dark"] {
+  --on-rose: 67 2 13;
+  --on-amber: 94 60 2;
+  --on-emerald: 3 66 45;
+  --on-sky: 2 55 80;
+  --on-indigo: 2 2 39;
+}
+[data-theme="light"] {
+  --on-rose: 255 255 255;
+  --on-amber: 72 47 4;
+  --on-emerald: 5 84 58;
+  --on-sky: 4 44 62;
+  --on-indigo: 255 255 255;
+}
+[data-theme="high-contrast"] {
+  --on-rose: 255 255 255;
+  --on-amber: 65 41 2;
+  --on-emerald: 2 82 55;
+  --on-sky: 1 36 52;
+  --on-indigo: 255 255 255;
+}
+/* colorblind-safe overrides -- after the blocks above, same pattern
+   as every other colorblind-safe override in this file. */
+[data-color-vision="colorblind-safe"] {
+  --on-rose: 91 38 3;
+  --on-amber: 104 72 3;
+  --on-emerald: 3 104 77;
+  --on-sky: 3 62 94;
+  --on-indigo: 64 2 33;
+}
+[data-theme="light"][data-color-vision="colorblind-safe"] {
+  --on-rose: 48 21 3;
+  --on-amber: 74 53 5;
+  --on-emerald: 5 86 65;
+  --on-sky: 3 37 55;
+  --on-indigo: 255 255 255;
+}
+[data-theme="high-contrast"][data-color-vision="colorblind-safe"] {
+  --on-rose: 32 13 1;
+  --on-amber: 70 48 2;
+  --on-emerald: 2 82 61;
+  --on-sky: 1 30 45;
+  --on-indigo: 255 255 255;
+}
+
+/* ============================================================
+   FILL-HOVER TOKENS (DEFECT 7)
+   Every solid-button hover in this codebase moves to -400, i.e.
+   LIGHTER -- hover:bg-rose-400, hover:bg-indigo-400, etc. That's the
+   right direction for a dark ink (amber/emerald/sky's on-ink is dark
+   in every theme/mode, so lightening the fill only ever gains
+   contrast -- verified worst case 4.50:1 across all 18 of their
+   cells; left untouched). It is the WRONG direction for a white ink:
+   on-rose and on-indigo are white in several theme/mode combos (see
+   the ON-FILL INK block above), and white text/icons on -400 fail as
+   low as 2.07:1 in colorblind-safe high-contrast -- including
+   2.69:1/2.98:1 in default/dark, TODAY'S SHIPPING DEFAULT. The ink
+   moving away from the fill's luminance is the thing the resting-fill
+   fix already relies on; a hover state that moves the fill TOWARD the
+   ink's luminance instead undoes it. Fixed with a dedicated hover
+   fill, not a darker ink -- only rose and indigo need it, since only
+   their on-ink is white in some variants. Verified against the on-ink
+   above, all 12 theme/mode x family cells >= 5.83:1. Six of the
+   twelve are numerically identical to today's real -400 shade (every
+   cell where the ink is already dark, so lightening was already
+   safe); the other six -- every white-ink cell -- are new, deliberately
+   darker values, which is the conventional direction for a solid
+   button hover anyway. Applied as hover:bg-fillHover-{family} in
+   place of hover:bg-{family}-400 on solid-button sites ONLY -- see
+   tailwind.config.js's `fillHover` color family. Any other
+   hover:bg-rose-400/indigo-400 use (a translucent tint, a non-button
+   element) is left alone; see the className audit for which sites
+   actually changed. */
+:root, [data-theme="dark"] {
+  --fill-hover-rose: 251 113 133;
+  --fill-hover-indigo: 129 140 248;
+}
+[data-theme="light"] {
+  --fill-hover-rose: 189 21 49;
+  --fill-hover-indigo: 19 23 178;
+}
+[data-theme="high-contrast"] {
+  --fill-hover-rose: 187 4 35;
+  --fill-hover-indigo: 4 8 175;
+}
+[data-color-vision="colorblind-safe"] {
+  --fill-hover-rose: 243 160 104;
+  --fill-hover-indigo: 243 104 173;
+}
+[data-theme="light"][data-color-vision="colorblind-safe"] {
+  --fill-hover-rose: 235 137 71;
+  --fill-hover-indigo: 189 21 105;
+}
+[data-theme="high-contrast"][data-color-vision="colorblind-safe"] {
+  --fill-hover-rose: 251 158 96;
+  --fill-hover-indigo: 187 4 96;
+}
+
+/* ============================================================
+   INTERACTION AFFORDANCE (DEFECT 7, follow-up item 1)
+   A hover/focus signalled ONLY by a fill-color change is an SC 1.4.1
+   (Use of Color) concern regardless of contrast ratio -- 1.4.1 covers
+   color as the sole means of "indicating ... a state" at ANY delta,
+   not just a small one. (The fill-vs-fill delta measurement in
+   checks.mjs is kept as an ADVISORY signal of how thin that one
+   channel is -- not the test that decides this.) Same
+   redundant-encoding principle as the note-wrong/out-of-tune glyphs,
+   applied to interaction state instead of verdict color: every
+   solid-fill button gets a geometry-based ring on hover/focus-visible
+   that doesn't depend on the button's own family hue at all, so the
+   state change still reads with color vision deficiency, in any
+   theme, independent of which family's fill it sits on. Ring color is
+   --ink-strong against a --slate-900 offset (both already theme-
+   aware page/panel tokens), not a literal white, so it stays visible
+   against the page in light theme too, not just dark/high-contrast.
+   The high-contrast theme's focus-visible ring is heavier again
+   (thicker, more offset) -- the "stronger focus-visible" tailwind.
+   config.js's hc: variant was introduced for but never had an actual
+   rule until now. Applied via the .maistro-solid-btn class on every
+   site with a hover:bg-{family}-400/fillHover-{family} fill change
+   (see the className audit for the exact list). */
+.maistro-solid-btn {
+  outline: none;
+  box-shadow: 0 0 0 0 transparent;
+  transition: background-color 150ms, box-shadow 150ms;
+}
+.maistro-solid-btn:hover,
+.maistro-solid-btn:focus-visible {
+  box-shadow: 0 0 0 2px rgb(var(--slate-900)), 0 0 0 4px rgb(var(--ink-strong));
+}
+[data-theme="high-contrast"] .maistro-solid-btn:focus-visible {
+  box-shadow: 0 0 0 3px rgb(var(--slate-900)), 0 0 0 7px rgb(var(--ink-strong));
 }

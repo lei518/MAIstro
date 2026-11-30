@@ -4,6 +4,11 @@ export default function Popover({
     label,
     tone = 'default',
     panelClassName = '',
+    // Which side of the button the panel opens on, and which button
+    // edge it lines up with. Defaults suit a bottom-docked bar; a
+    // trigger near the top/right of the viewport needs 'bottom'/'right'.
+    placement = 'top',
+    align = 'left',
     children,
 }) {
     const [open, setOpen] = useState(false);
@@ -44,6 +49,10 @@ export default function Popover({
                 ? 'text-sky-300/90 hover:text-sky-200'
                 : 'text-slate-500 hover:text-slate-300';
 
+    const placementClasses =
+        placement === 'bottom' ? 'top-full mt-2' : 'bottom-full mb-2';
+    const alignClasses = align === 'right' ? 'right-0' : 'left-0';
+
     return (
         <div className="relative" ref={rootRef}>
             <button
@@ -72,7 +81,7 @@ export default function Popover({
 
             {open && (
                 <div
-                    className={`absolute bottom-full left-0 z-30 mb-2 w-72 rounded-xl border border-slate-700 bg-slate-900 p-3 shadow-xl ${panelClassName}`}
+                    className={`absolute z-30 w-72 rounded-xl border border-slate-700 bg-slate-900 p-3 shadow-xl ${placementClasses} ${alignClasses} ${panelClassName}`}
                 >
                     {children}
                 </div>

@@ -32,8 +32,8 @@ export default function ConfirmDialog({
 
     const confirmClasses =
         tone === 'danger'
-            ? 'bg-rose-500 hover:bg-rose-400'
-            : 'bg-indigo-500 hover:bg-indigo-400';
+            ? 'maistro-solid-btn bg-rose-500 text-on-rose hover:bg-fillHover-rose'
+            : 'maistro-solid-btn bg-indigo-500 text-on-indigo hover:bg-fillHover-indigo';
 
     return (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
@@ -50,7 +50,7 @@ export default function ConfirmDialog({
                 aria-label={title}
             >
                 {title && (
-                    <h3 className="mb-2 text-base font-semibold text-white">
+                    <h3 className="mb-2 text-base font-semibold text-ink-strong">
                         {title}
                     </h3>
                 )}
@@ -63,7 +63,7 @@ export default function ConfirmDialog({
                     <button
                         type="button"
                         onClick={onCancel}
-                        className="rounded-lg bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-300 transition hover:bg-slate-700 hover:text-white"
+                        className="rounded-lg bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-300 transition hover:bg-slate-700 hover:text-ink-strong"
                     >
                         {cancelLabel}
                     </button>
@@ -71,7 +71,7 @@ export default function ConfirmDialog({
                     <button
                         type="button"
                         onClick={onConfirm}
-                        className={`rounded-lg px-3.5 py-2 text-sm font-semibold text-white transition ${confirmClasses}`}
+                        className={`rounded-lg px-3.5 py-2 text-sm font-semibold transition ${confirmClasses}`}
                     >
                         {confirmLabel}
                     </button>

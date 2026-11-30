@@ -1,6 +1,27 @@
 import { create } from 'zustand';
+import {
+  applyColorVisionMode,
+  applyTheme,
+  getStoredColorVisionMode,
+  getStoredTheme,
+} from './utils/themePreferences.js';
+import {
+  getStoredAutoFinish,
+  storeAutoFinish,
+} from './utils/sessionPreferences.js';
 
 export const useMaistroStore = create((set, get) => ({
+  // Theme ('light' | 'dark' | 'high-contrast') and color-vision mode
+  // ('default' | 'colorblind-safe') -- see index.css's THEME +
+  // COLOR-VISION TOKENS block for what these actually control.
+  // Initialized from localStorage (via themePreferences.js) so a
+  // saved preference survives reloads; index.html's own inline
+  // script already applied the data-theme/data-color-vision
+  // attributes before this module even loads, so setTheme/
+  // setColorVisionMode below only need to handle in-session changes.
+  theme: getStoredTheme(),
+  colorVisionMode: getStoredColorVisionMode(),
+
   health: null,
   sheet: null,
   // Informational notice shown briefly after loading a sheet —
@@ -47,6 +68,9 @@ export const useMaistroStore = create((set, get) => ({
   tempo: 120,
   enableMetronome: true,
   enableFeedback: true,
+  // Finish the session by itself once the piece has ended and the
+  // musician has gone quiet (see hooks/useAutoFinish.js). Persisted.
+  autoFinish: getStoredAutoFinish(),
 
   latestPitch: null,
   mistakes: [],
@@ -67,6 +91,16 @@ export const useMaistroStore = create((set, get) => ({
   practicePaused: false,
 
   audioSource: import.meta.env.VITE_AUDIO_SOURCE || 'browser',
+
+  setTheme: (theme) => {
+    applyTheme(theme);
+    set({ theme });
+  },
+
+  setColorVisionMode: (colorVisionMode) => {
+    applyColorVisionMode(colorVisionMode);
+    set({ colorVisionMode });
+  },
 
   setHealth: (health) => set({ health }),
 
@@ -93,6 +127,11 @@ export const useMaistroStore = create((set, get) => ({
 
   setEnableFeedback: (enableFeedback) =>
     set({ enableFeedback }),
+
+  setAutoFinish: (autoFinish) => {
+    storeAutoFinish(autoFinish);
+    set({ autoFinish });
+  },
 
   setSession: (session) =>
     set({

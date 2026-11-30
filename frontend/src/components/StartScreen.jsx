@@ -105,7 +105,7 @@ export default function StartScreen() {
                     Practice
                 </p>
 
-                <h1 className="text-3xl font-bold text-white md:text-4xl">
+                <h1 className="text-3xl font-bold text-ink-strong md:text-4xl">
                     Choose what to practice
                 </h1>
 
@@ -117,7 +117,7 @@ export default function StartScreen() {
             <button
                 type="button"
                 onClick={() => setMode('upload')}
-                className="mb-6 flex w-full items-center justify-center gap-2 rounded-2xl border border-dashed border-slate-700 bg-slate-900/40 px-4 py-4 text-sm font-semibold text-slate-300 transition hover:border-indigo-400 hover:text-white"
+                className="mb-6 flex w-full items-center justify-center gap-2 rounded-2xl border border-dashed border-slate-700 bg-slate-900/40 px-4 py-4 text-sm font-semibold text-slate-300 transition hover:border-indigo-400 hover:text-ink-strong"
             >
                 + Upload New Sheet
             </button>
@@ -139,7 +139,7 @@ export default function StartScreen() {
                         <button
                             type="button"
                             onClick={refresh}
-                            className="mt-2 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700 hover:text-white"
+                            className="mt-2 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700 hover:text-ink-strong"
                         >
                             Try again
                         </button>
@@ -168,7 +168,7 @@ export default function StartScreen() {
                                         className="w-full rounded-lg border border-slate-800/70 bg-slate-900/50 p-3 text-left transition hover:border-slate-700 disabled:cursor-wait disabled:opacity-60"
                                     >
                                         <div className="flex items-center justify-between gap-2">
-                                            <span className="min-w-0 truncate text-sm font-medium text-white">
+                                            <span className="min-w-0 truncate text-sm font-medium text-ink-strong">
                                                 {sheetItem.filename}
                                             </span>
 

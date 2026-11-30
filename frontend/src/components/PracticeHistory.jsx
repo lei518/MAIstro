@@ -83,7 +83,7 @@ function PracticeSessionCard({ session }) {
         <article className="rounded-lg border border-slate-800/70 bg-slate-900/50 p-3 transition hover:border-slate-700">
             <div className="mb-1.5 flex items-start justify-between gap-2">
                 <h3
-                    className="min-w-0 truncate text-sm font-medium text-white"
+                    className="min-w-0 truncate text-sm font-medium text-ink-strong"
                     title={session.filename || 'Unknown sheet'}
                 >
                     {session.filename || 'Unknown sheet'}
@@ -107,7 +107,7 @@ function PracticeSessionCard({ session }) {
             </p>
 
             {flags.length > 0 && (
-                <p className="mt-1.5 text-xs text-amber-400/80">
+                <p className="mt-1.5 text-xs text-amber-300/80">
                     {flags.join(' · ')}
                 </p>
             )}
@@ -177,7 +177,7 @@ export default function PracticeHistory() {
                     <button
                         type="button"
                         onClick={loadHistory}
-                        className="mt-2 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700 hover:text-white"
+                        className="mt-2 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-700 hover:text-ink-strong"
                     >
                         Try again
                     </button>
@@ -188,7 +188,7 @@ export default function PracticeHistory() {
                 <div className="rounded-lg border border-slate-800/70 bg-slate-900/40 p-6 text-center">
                     <div className="mb-2 text-2xl">♪</div>
 
-                    <p className="text-sm font-medium text-white">
+                    <p className="text-sm font-medium text-ink-strong">
                         No sessions yet
                     </p>
 
@@ -216,15 +216,46 @@ export default function PracticeHistory() {
                     </div>
 
                     <div className="space-y-2">
-                        {sessions.map((session, index) => (
-                            <PracticeSessionCard
-                                key={
-                                    session.session_id ||
-                                    `${session.started_at}-${index}`
-                                }
-                                session={session}
-                            />
-                        ))}
+                        {sessions.map((session, index) => {
+                            // Visible break (feedback-states follow-up item 1d): the
+                            // accuracy figures above and below this line were computed
+                            // under different definitions of "correct" -- see backend/
+                            // db.py's "Accuracy formula versioning" comment. Every
+                            // number in this list is already recomputed live under
+                            // TODAY's formula (get_practice_history), so there's no
+                            // actual jump in the numbers shown -- this is a disclosure
+                            // of when the methodology changed, not a correction to a
+                            // number. Sessions is newest-first, so the break renders
+                            // right before the first (reading downward) session whose
+                            // stats_version differs from the one just above it.
+                            const previous = sessions[index - 1];
+                            const showBreak =
+                                index > 0 &&
+                                session.stats_version !==
+                                    previous?.stats_version;
+
+                            return (
+                                <div
+                                    key={
+                                        session.session_id ||
+                                        `${session.started_at}-${index}`
+                                    }
+                                >
+                                    {showBreak && (
+                                        <div className="my-3 flex items-center gap-2 px-0.5">
+                                            <div className="h-px flex-1 bg-slate-800/70" />
+                                            <p className="text-[11px] text-slate-500">
+                                                Accuracy methodology updated
+                                                above this line
+                                            </p>
+                                            <div className="h-px flex-1 bg-slate-800/70" />
+                                        </div>
+                                    )}
+
+                                    <PracticeSessionCard session={session} />
+                                </div>
+                            );
+                        })}
                     </div>
                 </div>
             )}

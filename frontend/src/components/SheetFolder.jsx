@@ -66,12 +66,12 @@ export default function SheetFolder({
                     {label}
                 </span>
 
-                <span className="shrink-0 text-[11px] text-slate-600">
+                <span className="shrink-0 text-[11px] text-slate-500">
                     {sheets.length}
                 </span>
 
                 <ChevronIcon
-                    className={`h-3.5 w-3.5 shrink-0 text-slate-600 transition-transform duration-150 ${open ? 'rotate-90' : ''
+                    className={`h-3.5 w-3.5 shrink-0 text-slate-400 transition-transform duration-150 ${open ? 'rotate-90' : ''
                         }`}
                 />
             </button>
@@ -79,7 +79,7 @@ export default function SheetFolder({
             {open && (
                 <div className="mt-1 space-y-2 pl-1">
                     {sheets.length === 0 ? (
-                        <p className="rounded-lg border border-dashed border-slate-800/60 px-3 py-2 text-[11px] text-slate-600">
+                        <p className="rounded-lg border border-dashed border-slate-800/60 px-3 py-2 text-[11px] text-slate-500">
                             No files yet.
                         </p>
                     ) : (

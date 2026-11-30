@@ -88,7 +88,7 @@ export default function Sidebar() {
                 className="flex w-14 shrink-0 flex-col items-center gap-1.5 border-r border-slate-800/70 bg-slate-950/70 py-4"
                 aria-label="Utilities"
             >
-                <div className="mb-3 flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500 text-xs font-bold text-white">
+                <div className="mb-3 flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-500 text-xs font-bold text-on-indigo">
                     M
                 </div>
 
@@ -142,14 +142,14 @@ export default function Sidebar() {
             >
                 <div className="flex h-full w-80 flex-col">
                     <div className="flex shrink-0 items-center justify-between border-b border-slate-800/70 px-4 py-3">
-                        <h2 className="text-sm font-semibold text-white">
+                        <h2 className="text-sm font-semibold text-ink-strong">
                             {UTILITIES.find((u) => u.id === activePanel)?.label}
                         </h2>
 
                         <button
                             type="button"
                             onClick={() => setActivePanel(null)}
-                            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-800 hover:text-white"
+                            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-800 hover:text-ink-strong"
                             aria-label="Close panel"
                         >
                             <CloseIcon className="h-4 w-4" />

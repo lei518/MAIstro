@@ -14,18 +14,28 @@ import {
   uploadSheet,
 } from '../api/client.js';
 import { useMaistroStore } from '../store.js';
-import { getInstrument } from '../constants/instruments.js';
+import { getInstrument, getTuningHint } from '../constants/instruments.js';
+import {
+  NOTE_VERDICT_CONFIDENCE_MIN,
+  PITCH_TOLERANCE_CENTS,
+} from '../constants/pitchThresholds.js';
 import { getPlaybackPosition } from '../utils/playbackPosition.js';
 import { registerAudioClock } from '../utils/audioClock.js';
 import { waitForElementMapReady } from '../utils/elementMapReadiness.js';
+import { usePracticeClock } from '../hooks/usePracticeClock.js';
+import { useAutoFinish } from '../hooks/useAutoFinish.js';
 import Popover from './Popover.jsx';
 import InstrumentPicker from './InstrumentPicker.jsx';
 import PracticeResultModal from './PracticeResultModal.jsx';
+import PitchMeter from './PitchMeter.jsx';
+import { PITCH_STATE_GLYPHS } from './PitchGlyphs.jsx';
 import {
-  statusFromPitch,
   getWrittenNote,
+  getPitchState,
+  PITCH_STATE_CLASSES,
   pct,
   hz,
+  cents,
 } from '../utils/pitchDisplay.js';
 
 let micContext = null;
@@ -95,7 +105,12 @@ let micStreamPaused = false;
 // diagnostic session mentioned below) while cutting the weaker,
 // more YIN-ambiguous end of the confidence range that used to be
 // caught by requiring a second consecutive frame to agree.
-const NOTE_VERDICT_CONFIDENCE_MIN = 0.7;
+//
+// Moved to constants/pitchThresholds.js (same value, imported below)
+// so the feedback-redesign presentation layer (PitchMeter, the live
+// status region) reads this exact number instead of guessing its own
+// copy. That module is now the single source; this file imports it
+// like everything else that needs it.
 
 // Raised back to 2 (from 1) for the hardware (Raspberry Pi I2S mic) audio
 // source. The 1-frame rule was tuned for the browser's AudioWorkletNode
@@ -230,6 +245,84 @@ function cancelQueuedUiUpdates() {
   pendingMistakes = [];
 }
 
+// Feedback-states work, item 1: tier order for the sticky "worst tier
+// wins, never downgrades, never re-decides within the same tier"
+// invariant. Strictly increasing only -- a note once decided only
+// ever moves to a HIGHER number, matching the original single-tier
+// version of this rule (which only ever moved toward 'wrong'). Both
+// out-of-tune directions share one tier so a wavering direction on an
+// already-decided note doesn't flip-flop the store/paint every frame
+// -- same anti-flicker reasoning the original design had for the
+// amber/red split, just extended to cover the new third value at
+// that tier. 'uncertain' sits below both real verdicts (see
+// finalizeUncertainVerdict) so it can fill the gap when nothing else
+// ever fired, but never overwrites a real one decided either before
+// or after it.
+function verdictTier(verdict) {
+  switch (verdict) {
+    case 'wrong':
+      return 3;
+    case 'out_of_tune_high':
+    case 'out_of_tune_low':
+      return 2;
+    case 'uncertain':
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+// Feedback-states work, item 2 (uncertain): called once a note's
+// window has effectively elapsed from the live stream's perspective
+// -- either the playback cursor has moved to the next note index, or
+// practice has stopped outright (see recordNoteVerdictFrame's
+// transition check and onEnd below). Marks 'uncertain' only when
+// frames existed for this note (counters.total > 0 -- otherwise
+// nothing was heard at all, which is backend missed_notes'
+// territory, not this) AND every single one of them was rejected for
+// low confidence (counters.qualifying === 0) AND no real verdict
+// already exists. A rest, silence before the musician starts, or a
+// note never reached all have counters.total === 0 (no frames ever
+// landed in that window), so they fall through untouched -- no
+// special-casing needed for any of the three beyond this one check.
+function finalizeUncertainVerdict(noteIndex) {
+  if (noteIndex == null) return;
+
+  const counters = noteFrameCounters[noteIndex];
+
+  if (!counters || counters.total === 0 || counters.qualifying > 0) {
+    return;
+  }
+
+  const { noteVerdicts, setNoteVerdict } = useMaistroStore.getState();
+
+  if (verdictTier('uncertain') <= verdictTier(noteVerdicts[noteIndex])) {
+    return;
+  }
+
+  setNoteVerdict(noteIndex, 'uncertain');
+
+  window.dispatchEvent(
+    new CustomEvent('maistro:note-verdict', {
+      detail: {
+        noteIndex,
+        verdict: 'uncertain',
+        // No single frame's capture time anchors this decision (it's
+        // decided from the ABSENCE of a confident reading across a
+        // whole window, not from one frame crossing a streak
+        // threshold), so there's nothing meaningful to measure
+        // capture-to-paint latency against -- flushPendingVerdictPaints
+        // already skips latency recording whenever this isn't a
+        // number, which keeps 'uncertain' out of the wrong/out-of-tune
+        // latency samples rather than polluting them with an unrelated
+        // zero.
+        decidedAtMs: null,
+        isFirstBar: isNoteInFirstBar(noteIndex),
+      },
+    }),
+  );
+}
+
 function recordNoteVerdictFrame(msg) {
   const noteIndex = msg.note_index;
 
@@ -254,6 +347,7 @@ function recordNoteVerdictFrame(msg) {
   if (noteIndex !== lastTalliedNoteIndex) {
     if (lastTalliedNoteIndex !== null) {
       logNoteFrameSummary(lastTalliedNoteIndex);
+      finalizeUncertainVerdict(lastTalliedNoteIndex);
     }
 
     lastTalliedNoteIndex = noteIndex;
@@ -325,19 +419,25 @@ function recordNoteVerdictFrame(msg) {
 
   if (!qualifiesWrong && !qualifiesOutOfTune) return;
 
-  const verdict = qualifiesWrong ? 'wrong' : 'out_of_tune';
+  // Feedback-states item 1: direction is the actionable half of
+  // out-of-tune feedback. pitch_direction is already on every
+  // non-in-tune pitch_update (see main.py) -- this is the only place
+  // that was ever missing. Same amber ink for both; the glyph
+  // overlay's triangle direction (ScoreViewer.jsx) is the only new
+  // distinguishing signal, which keeps this colorblind-safe for free.
+  const verdict = qualifiesWrong
+    ? 'wrong'
+    : msg.pitch_direction === 'low'
+      ? 'out_of_tune_low'
+      : 'out_of_tune_high';
 
   const { noteVerdicts, setNoteVerdict } =
     useMaistroStore.getState();
 
   const current = noteVerdicts[noteIndex];
 
-  // Sticky marking, worst tier wins: once a note is marked, it only ever moves toward
-  // 'wrong' (never back to 'out_of_tune', never cleared), and a note already 'wrong'
-  // never gets overwritten by a later 'out_of_tune' reading. Since a note is never
-  // marked "correct," this also means each note triggers at most one store write per
-  // tier transition (out_of_tune, then possibly wrong) rather than one per frame.
-  if (current === verdict || current === 'wrong') return;
+  // Sticky marking, worst TIER wins -- see verdictTier's comment.
+  if (verdictTier(verdict) <= verdictTier(current)) return;
 
   setNoteVerdict(noteIndex, verdict);
 
@@ -916,6 +1016,19 @@ function resumeMetronomeLoop() {
   });
 }
 
+function AutoFinishToggle({ checked, onChange }) {
+  return (
+    <label className="flex items-center gap-2 text-sm text-slate-300">
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      Finish automatically when the piece ends
+    </label>
+  );
+}
+
 function StepBadge({
   number,
   label,
@@ -925,7 +1038,7 @@ function StepBadge({
   return (
     <div
       className={`flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-semibold ${active
-        ? 'bg-indigo-500 text-white'
+        ? 'bg-indigo-500 text-on-indigo'
         : done
           ? 'bg-emerald-500/20 text-emerald-300'
           : 'bg-slate-800 text-slate-400'
@@ -980,6 +1093,16 @@ export default function Controls() {
   const [countInNumber, setCountInNumber] =
     useState(null);
 
+  // Facts about the latest session that the Practice Result needs but
+  // the stats response does not carry.
+  const sessionScopeModeRef = useRef(null);
+  const endedEarlyRef = useRef(false);
+  const wasPausedRef = useRef(false);
+
+  // True while onEnd is running: Stop and auto-finish share that
+  // handler and must not post the same session's end twice.
+  const endingRef = useRef(false);
+
   const {
     sheet,
     sheetNotice,
@@ -987,6 +1110,7 @@ export default function Controls() {
     tempo,
     enableMetronome,
     enableFeedback,
+    autoFinish,
     uploadBusy,
     practiceBusy,
     practicePaused,
@@ -1002,6 +1126,7 @@ export default function Controls() {
     setTempo,
     setEnableMetronome,
     setEnableFeedback,
+    setAutoFinish,
     setSheet,
     setInstrument,
     setSheetNotice,
@@ -1020,6 +1145,19 @@ export default function Controls() {
     setIsPlaying,
     setIsPaused,
   } = useMaistroStore();
+
+  // Feedback redesign: the live status region's "Measure 9 · Beat 3"
+  // label reads the SAME clock PracticeProgress already renders
+  // elsewhere in this panel, rather than a second, independently
+  // computed one that could drift from it -- see usePracticeClock.
+  const practiceClock = usePracticeClock();
+
+  const autoFinishCountdown = useAutoFinish({
+    enabled: autoFinish,
+    sessionActive: practiceBusy,
+    paused: practicePaused,
+    onFinish: onEnd,
+  });
 
   useEffect(() => {
     isPlayingRef.current = isPlaying;
@@ -1228,6 +1366,8 @@ export default function Controls() {
     cancelQueuedUiUpdates();
 
     setSession(newSession);
+    sessionScopeModeRef.current = targetScope?.mode ?? null;
+    wasPausedRef.current = false;
 
     const ws =
       openPracticeSocket(
@@ -1315,6 +1455,15 @@ export default function Controls() {
         'pitch_update'
       ) {
         recordNoteVerdictFrame(msg);
+
+        // Every frame, not the throttled UI feed: auto-finish counts
+        // consecutive ones. Deliberately not tied to note_index, which
+        // is null past the end of the piece.
+        window.dispatchEvent(
+          new CustomEvent('maistro:pitch-frame', {
+            detail: { confidence: msg.confidence },
+          }),
+        );
 
         queueUiUpdate(
           { pitch: msg },
@@ -2098,6 +2247,7 @@ export default function Controls() {
       new CustomEvent('maistro:practice-pause'),
     );
 
+    wasPausedRef.current = true;
     setPracticePaused(true);
   }
 
@@ -2116,12 +2266,27 @@ export default function Controls() {
 
   async function onEnd() {
     if (
-      !session?.session_id
+      !session?.session_id ||
+      endingRef.current
     ) {
       return;
     }
 
+    endingRef.current = true;
+
+    // Read before 'maistro:practice-stop' below resets it.
+    endedEarlyRef.current =
+      !autoFinishCountdown.hasScoreCompleted();
+
     setError('');
+
+    // The transition check inside recordNoteVerdictFrame only ever
+    // finalizes the OUTGOING note when the cursor moves to the next
+    // one -- the last note of the piece (or whatever note was active
+    // when practice was stopped early) never gets that transition, so
+    // it needs the same uncertain check run here once, before the
+    // note-tracking state below is torn down.
+    finalizeUncertainVerdict(lastTalliedNoteIndex);
 
     try {
       // If we're stopping from a paused state, the shared
@@ -2177,6 +2342,7 @@ export default function Controls() {
         err.message,
       );
     } finally {
+      endingRef.current = false;
       setPracticeBusy(false);
       setPracticePaused(false);
       setWsStatus(
@@ -2282,7 +2448,7 @@ export default function Controls() {
         </div>
 
         <div className="mb-3">
-          <h2 className="text-xl font-semibold text-white">
+          <h2 className="text-xl font-semibold text-ink-strong">
             Upload Music Sheet
           </h2>
         </div>
@@ -2327,7 +2493,7 @@ export default function Controls() {
               !selectedFile ||
               !instrument
             }
-            className="w-full rounded-lg bg-indigo-500 px-4 py-3 font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-40"
+            className="maistro-solid-btn w-full rounded-lg bg-indigo-500 px-4 py-3 font-semibold text-on-indigo transition hover:bg-fillHover-indigo disabled:cursor-not-allowed disabled:opacity-40"
           >
             {uploadBusy
               ? 'Converting...'
@@ -2377,7 +2543,7 @@ export default function Controls() {
             : 'Connecting to the microphone…'}
         </p>
 
-        <p className="text-4xl font-bold tabular-nums text-white">
+        <p className="text-4xl font-bold tabular-nums text-ink-strong">
           {countInNumber || '…'}
         </p>
       </div>
@@ -2388,7 +2554,31 @@ export default function Controls() {
    * PRACTICE RUNNING
    */
   if (practiceBusy) {
-    const liveStatus = statusFromPitch(latestPitch);
+    // Feedback redesign: one state derivation (getPitchState) feeds
+    // the meter, the glyph, the chip text color and the cents color --
+    // every piece of the live status region agrees by construction,
+    // not by four separate pieces of logic staying in sync by luck.
+    const pitchState = getPitchState(
+      latestPitch?.cent_diff,
+      latestPitch?.confidence,
+    );
+    const pitchStateColors = PITCH_STATE_CLASSES[pitchState];
+    const PitchStateGlyph = PITCH_STATE_GLYPHS[pitchState];
+    const pitchStateLabel = {
+      'in-tune': 'In Tune',
+      sharp: 'Sharp',
+      flat: 'Flat',
+      wrong: 'Wrong Note',
+      'not-heard': 'Not Heard',
+    }[pitchState];
+    // Not Heard shows no detection-derived readouts: a precise note,
+    // Hz or cents figure beside it would contradict the state.
+    const notHeard = pitchState === 'not-heard';
+    const tuningHint = getTuningHint(instrument, pitchState);
+    const showTranspositionLine =
+      latestPitch?.written_note &&
+      latestPitch?.expected_note &&
+      latestPitch.written_note !== latestPitch.expected_note;
 
     return (
       <div className="flex flex-col gap-3 rounded-2xl border border-slate-800/70 bg-slate-900/60 px-4 py-3">
@@ -2420,6 +2610,30 @@ export default function Controls() {
 
           <PracticeProgress />
 
+          {/* Announced once when the countdown appears, not on every
+              tick. Always mounted so screen readers pick up the change. */}
+          <p role="status" className="sr-only">
+            {autoFinishCountdown.secondsLeft !== null
+              ? 'The piece has ended and practice is about to finish. Use Keep playing to continue.'
+              : ''}
+          </p>
+
+          {autoFinishCountdown.secondsLeft !== null && (
+            <div className="flex shrink-0 items-center gap-3 rounded-lg border border-indigo-400/30 bg-indigo-500/10 py-1.5 pl-3 pr-1.5">
+              <span className="text-sm font-semibold text-indigo-200">
+                Finishing in {autoFinishCountdown.secondsLeft}…
+              </span>
+
+              <button
+                type="button"
+                onClick={autoFinishCountdown.keepPlaying}
+                className="maistro-solid-btn rounded-md bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-on-indigo transition hover:bg-fillHover-indigo"
+              >
+                Keep playing
+              </button>
+            </div>
+          )}
+
           <div className="flex shrink-0 items-center gap-2">
             <button
               onClick={
@@ -2427,7 +2641,7 @@ export default function Controls() {
                   ? onResumePractice
                   : onPausePractice
               }
-              className="flex h-10 w-10 items-center justify-center rounded-full bg-indigo-500 text-white transition hover:bg-indigo-400"
+              className="maistro-solid-btn flex h-10 w-10 items-center justify-center rounded-full bg-indigo-500 text-on-indigo transition hover:bg-fillHover-indigo"
               aria-label={
                 practicePaused
                   ? 'Resume practice'
@@ -2449,7 +2663,7 @@ export default function Controls() {
             <button
               onClick={onEnd}
               disabled={!session}
-              className="flex h-10 w-10 items-center justify-center rounded-full bg-rose-500 text-white transition hover:bg-rose-400 disabled:cursor-not-allowed disabled:opacity-60"
+              className="maistro-solid-btn flex h-10 w-10 items-center justify-center rounded-full bg-rose-500 text-on-rose transition hover:bg-fillHover-rose disabled:cursor-not-allowed disabled:opacity-60"
               aria-label="Stop practice"
               title="Stop practice"
             >
@@ -2459,43 +2673,115 @@ export default function Controls() {
         </div>
 
         {(latestPitch || error) && (
-          <div className="flex flex-wrap items-center gap-x-6 gap-y-1 border-t border-slate-800/70 pt-2.5 text-xs">
+          <div className="border-t border-slate-800/70 pt-2.5">
             {latestPitch && (
-              <>
-                <div>
-                  <span className="text-slate-500">Played </span>
-                  <span className="font-semibold text-white">
-                    {latestPitch?.note_name || '--'}
-                  </span>{' '}
-                  <span className="text-slate-600">
-                    {hz(latestPitch?.frequency)}
-                  </span>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
+                {/* Column 1 -- played note, fixed width. order-2 on
+                    mobile so the meter (column 2) renders first when
+                    stacked, per the "meter first" responsive rule;
+                    sm:order-none restores natural DOM order (1, 2, 3)
+                    once there's room for a row. */}
+                <div className="order-2 w-full shrink-0 sm:order-none sm:w-[236px]">
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-500">
+                    Measure {practiceClock.measureNumber} · Beat{' '}
+                    {practiceClock.beatInMeasure}
+                  </p>
+
+                  <div className="mt-1 flex items-baseline gap-2">
+                    <span
+                      className={`text-[54px] font-bold leading-none ${notHeard ? 'text-slate-400' : 'text-ink-strong'}`}
+                    >
+                      {notHeard ? '—' : latestPitch?.note_name || '--'}
+                    </span>
+                    <span className="text-sm text-slate-400">
+                      target {getWrittenNote(latestPitch)}
+                    </span>
+                  </div>
+
+                  {/* Omitted entirely for a non-transposing instrument
+                      (written note === concert note) rather than
+                      printing "written A4, concert A4". */}
+                  {showTranspositionLine && (
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      {latestPitch.instrument_label} — written{' '}
+                      {latestPitch.written_note}, concert{' '}
+                      {latestPitch.expected_note}
+                    </p>
+                  )}
                 </div>
 
-                <div>
-                  <span className="text-slate-500">Target </span>
-                  <span className="font-semibold text-white">
-                    {getWrittenNote(latestPitch)}
-                  </span>
+                {/* Column 2 -- the meter, flexible width, first when stacked. */}
+                <div className="order-1 min-w-0 flex-1 sm:order-none">
+                  <PitchMeter
+                    cents={latestPitch?.cent_diff}
+                    confidence={latestPitch?.confidence}
+                  />
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    ±{PITCH_TOLERANCE_CENTS}¢ counts as in tune
+                  </p>
                 </div>
 
-                <div>
-                  <span className="text-slate-500">Confidence </span>
-                  <span className="font-semibold text-white">
-                    {pct(latestPitch?.confidence)}
+                {/* Column 3 -- state + cents, fixed width, right-aligned. */}
+                <div className="order-3 w-full shrink-0 text-right sm:order-none sm:w-[196px]">
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full border border-slate-400/25 bg-slate-400/10 px-2.5 py-1 text-xs font-semibold ${pitchStateColors.text}`}
+                  >
+                    <PitchStateGlyph className="h-[15px] w-[15px]" />
+                    {pitchStateLabel}
                   </span>
-                </div>
 
-                <span
-                  className={`rounded-full px-2 py-0.5 font-semibold ${liveStatus.cls}`}
-                >
-                  {liveStatus.label}
+                  <p
+                    className={`mt-1 text-[40px] font-bold leading-none ${pitchStateColors.text}`}
+                  >
+                    {notHeard ? '—' : cents(latestPitch?.cent_diff)}
+                  </p>
+
+                  {tuningHint && (
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      {tuningHint}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {latestPitch && (
+              <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-800/70 pt-2">
+                <span>
+                  <span className="text-xs text-slate-500">
+                    Detected{' '}
+                  </span>
+                  {/* The hierarchy fix: this is the direct output of
+                      the pitch-detection pipeline, so it gets the
+                      strongest ink tier in the strip, not the
+                      dimmest. */}
+                  <span
+                    className={`text-[15px] font-semibold ${notHeard ? 'text-slate-400' : 'text-ink-strong'}`}
+                  >
+                    {notHeard ? '—' : hz(latestPitch?.frequency)}
+                  </span>
                 </span>
-              </>
+
+                <span className="text-[13px] text-slate-400">
+                  Target {hz(latestPitch?.expected_freq)}
+                </span>
+
+                <span className="text-[13px] text-slate-400">
+                  Tempo {tempo} BPM
+                </span>
+
+                {/* Demoted below the performance data above: a model
+                    internal, not something a musician acts on
+                    mid-phrase. Kept visible (useful in a demo) but no
+                    longer semibold or at the same ink tier. */}
+                <span className="ml-auto text-[12px] text-slate-300">
+                  Confidence {pct(latestPitch?.confidence)}
+                </span>
+              </div>
             )}
 
             {error && (
-              <span className="ml-auto rounded-lg border border-rose-400/20 bg-rose-500/10 px-2.5 py-1 text-rose-200">
+              <span className="mt-2 inline-block rounded-lg border border-rose-400/20 bg-rose-500/10 px-2.5 py-1 text-xs text-rose-200">
                 {String(error)}
               </span>
             )}
@@ -2532,10 +2818,26 @@ export default function Controls() {
                       )}
                     </div>
 
-                    {mistake.message && (
+                    {/* "Expected A4, played G#4, 112 cents flat" -- position
+                        alone (the old generic mistake.message) doesn't tell a
+                        musician what to actually do about it; these three
+                        figures already existed in the backend comparison, just
+                        never reached this row. */}
+                    {mistake.expected_note &&
+                    mistake.played_note &&
+                    mistake.cent_diff != null ? (
                       <p className="mt-1 text-xs text-rose-200/70">
-                        {mistake.message}
+                        Expected {mistake.expected_note}, played{' '}
+                        {mistake.played_note},{' '}
+                        {Math.abs(Math.round(mistake.cent_diff))} cents{' '}
+                        {mistake.cent_diff > 0 ? 'sharp' : 'flat'}
                       </p>
+                    ) : (
+                      mistake.message && (
+                        <p className="mt-1 text-xs text-rose-200/70">
+                          {mistake.message}
+                        </p>
+                      )
                     )}
                   </div>
                 ))}
@@ -2562,6 +2864,13 @@ export default function Controls() {
               >
                 Feedback {enableFeedback ? 'on' : 'off'}
               </span>
+            </div>
+
+            <div className="mt-3 border-t border-slate-800 pt-3">
+              <AutoFinishToggle
+                checked={autoFinish}
+                onChange={setAutoFinish}
+              />
             </div>
           </Popover>
         </div>
@@ -2607,7 +2916,7 @@ export default function Controls() {
           </div>
 
           <div className="flex min-w-[220px] flex-1 items-center gap-3">
-            <span className="shrink-0 text-2xl font-bold tabular-nums text-white">
+            <span className="shrink-0 text-2xl font-bold tabular-nums text-ink-strong">
               {tempo}
             </span>
 
@@ -2637,7 +2946,7 @@ export default function Controls() {
                 setTempoConfirmed(true);
                 setSheetNotice(null);
               }}
-              className="rounded-lg bg-indigo-500 px-4 py-2 font-semibold text-white transition hover:bg-indigo-400"
+              className="maistro-solid-btn rounded-lg bg-indigo-500 px-4 py-2 font-semibold text-on-indigo transition hover:bg-fillHover-indigo"
             >
               Confirm Tempo
             </button>
@@ -2767,10 +3076,23 @@ export default function Controls() {
                     )}
                   </div>
 
-                  {mistake.message && (
+                  {/* "Expected A4, played G#4, 112 cents flat" -- see the
+                      matching comment on the other Recent Issues list above. */}
+                  {mistake.expected_note &&
+                  mistake.played_note &&
+                  mistake.cent_diff != null ? (
                     <p className="mt-1 text-xs text-rose-200/70">
-                      {mistake.message}
+                      Expected {mistake.expected_note}, played{' '}
+                      {mistake.played_note},{' '}
+                      {Math.abs(Math.round(mistake.cent_diff))} cents{' '}
+                      {mistake.cent_diff > 0 ? 'sharp' : 'flat'}
                     </p>
+                  ) : (
+                    mistake.message && (
+                      <p className="mt-1 text-xs text-rose-200/70">
+                        {mistake.message}
+                      </p>
+                    )
                   )}
                 </div>
               ))}
@@ -2801,6 +3123,13 @@ export default function Controls() {
               />
               Enable feedback
             </label>
+
+            {/* Also here so it can be switched off before a session
+                starts, not only while one is running. */}
+            <AutoFinishToggle
+              checked={autoFinish}
+              onChange={setAutoFinish}
+            />
           </div>
         </Popover>
 
@@ -2808,7 +3137,7 @@ export default function Controls() {
           {!isPlaying ? (
             <button
               onClick={onStartPlayback}
-              className="flex items-center gap-2 rounded-lg bg-indigo-500 px-3.5 py-2 text-sm font-semibold text-white transition hover:bg-indigo-400"
+              className="maistro-solid-btn flex items-center gap-2 rounded-lg bg-indigo-500 px-3.5 py-2 text-sm font-semibold text-on-indigo transition hover:bg-fillHover-indigo"
             >
               <PlayIcon className="h-3.5 w-3.5" />
               Listen to Reference
@@ -2821,7 +3150,7 @@ export default function Controls() {
                     ? onResumePlayback
                     : onPausePlayback
                 }
-                className="flex h-9 w-9 items-center justify-center rounded-full bg-indigo-500 text-white transition hover:bg-indigo-400"
+                className="maistro-solid-btn flex h-9 w-9 items-center justify-center rounded-full bg-indigo-500 text-on-indigo transition hover:bg-fillHover-indigo"
                 aria-label={
                   isPaused
                     ? 'Resume reference'
@@ -2842,7 +3171,7 @@ export default function Controls() {
 
               <button
                 onClick={stopPlayback}
-                className="flex h-9 w-9 items-center justify-center rounded-full bg-rose-500 text-white transition hover:bg-rose-400"
+                className="maistro-solid-btn flex h-9 w-9 items-center justify-center rounded-full bg-rose-500 text-on-rose transition hover:bg-fillHover-rose"
                 aria-label="Stop reference"
                 title="Stop reference"
               >
@@ -2854,7 +3183,7 @@ export default function Controls() {
           <button
             onClick={onStartWithCountIn}
             disabled={isPlaying}
-            className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+            className="maistro-solid-btn rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-on-emerald transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
           >
             Start Practice
           </button>
@@ -2889,6 +3218,9 @@ export default function Controls() {
         totalMeasures={scoreTimeline.totalMeasures}
         onClose={closeResultModal}
         onStartTargetedPractice={onStartTargetedPractice}
+        isRangeSession={sessionScopeModeRef.current === 'range'}
+        endedEarly={endedEarlyRef.current}
+        wasPaused={wasPausedRef.current}
       />
     </div>
   );

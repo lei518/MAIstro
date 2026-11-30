@@ -29,6 +29,54 @@ PITCH_TOLERANCE_CENTS = float(os.getenv("MAISTRO_PITCH_TOLERANCE_CENTS", "50"))
 # TimingTolerantMatcher in main.py): a note played out of tune must still be recognised as
 # THAT note for timing/attribution purposes, not treated as some other, unrelated pitch.
 PITCH_WRONG_NOTE_CENTS = float(os.getenv("MAISTRO_PITCH_WRONG_NOTE_CENTS", "100"))
+
+# ---- The four confidence/frame-count thresholds ---------------------------------------
+# Four different numbers gate four different things, in three different files, and they
+# are NOT the same value on purpose -- documented here, the one place a panelist (or
+# anyone else wondering "why these numbers") would look first, rather than only in chat.
+# Honest answer on provenance: all four were chosen empirically against real playing
+# sessions during development (see db.py's module docstring and the session referenced in
+# Controls.jsx's NOTE_VERDICT_CONSECUTIVE_WRONG comment) -- a sensitivity analysis (how
+# much the reported accuracy or the live marks change as each one moves) has NOT been run.
+# That is a real gap, not a hedge: the four numbers below are a place to start that
+# analysis, not a conclusion of one.
+#
+#   PITCH_CONFIDENCE_MIN = 0.30 (this file)
+#     Gates whether a single wrong_note FRAME becomes a live 'mistake' message/DB row
+#     (main.py) and whether a frame counts at all toward db.py's missed_notes (a note is
+#     "missed" only once nothing in its window clears even this bar -- the lowest of the
+#     four, deliberately: "was ANYTHING real heard here" should be an easy bar to clear).
+#
+#   STATS_MIN_CONFIDENCE = 0.6 (db.py)
+#     Gates whether a frame counts toward a NOTE's accuracy verdict (note_results) or
+#     toward uncertain_notes' "every reading too unconfident to trust" check. This is the
+#     number that actually drives the reported pitch_accuracy percentage -- not
+#     PITCH_CONFIDENCE_MIN above, a mix-up worth naming explicitly since it is the easy one
+#     to make reading this code for the first time.
+#
+#   STATS_MIN_FRAMES = 4 (db.py)
+#     A note needs at least this many STATS_MIN_CONFIDENCE-or-better readings before
+#     note_results will call it correct or wrong at all -- below this, a note with SOME
+#     confident readings still counts as correct by omission (db.py's
+#     insufficient_frame_notes instruments how often this actually happens; it does not
+#     yet affect the ratio -- see that function's docstring).
+#
+#   NOTE_VERDICT_CONFIDENCE_MIN = 0.7 (frontend/src/components/Controls.jsx)
+#     Gates whether a LIVE frame counts toward the on-score red/amber marking a musician
+#     sees DURING practice -- the strictest of the four, deliberately: a mark painted on
+#     the score and then found wrong would undermine the whole feature, more than a
+#     delayed mark would. Lives in the frontend, not here, because it governs a live
+#     per-frame UI decision, not anything persisted -- documented here anyway, since "why
+#     are there three different confidence numbers" is one question, not three.
+#
+#     Because this live gate (0.7) is STRICTER than the stats gate (0.6), a note can be
+#     marked 'uncertain' on the score in real time (every live frame below 0.7) while still
+#     counting as CORRECT in the end-of-session result (it had readings between 0.6 and
+#     0.7, enough for STATS_MIN_CONFIDENCE but not for NOTE_VERDICT_CONFIDENCE_MIN). This is
+#     a real, visible disagreement between the live and post-hoc paths, not a contradiction
+#     to resolve -- they are answering different questions ("should I paint something on
+#     the score right now" vs. "did this note, on the whole, count as correct") with
+#     different costs for being wrong, so a different bar for each is intentional.
 PITCH_CONFIDENCE_MIN = float(os.getenv("MAISTRO_PITCH_CONFIDENCE_MIN", "0.30"))
 
 # The browser audio source now streams much smaller chunks than

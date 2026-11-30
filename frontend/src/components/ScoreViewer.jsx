@@ -26,11 +26,38 @@ import {
 const ROW_GROUPING_THRESHOLD_PX = 20;
 const MEASURE_HIGHLIGHT_PADDING_PX = 6;
 
-// Applied to a wrong note's <g> element — see index.css for the
-// fill/stroke rule (Tailwind rose palette, matching
-// FeedbackOverlay.jsx's mistake styling).
-const WRONG_NOTE_CLASS = 'maistro-note-wrong';
-const OUT_OF_TUNE_CLASS = 'maistro-note-out-of-tune';
+// Verdict painting, feedback-states rework: a note's verdict is now
+// one of 'wrong' | 'out_of_tune_high' | 'out_of_tune_low' |
+// 'uncertain' | undefined (correct/unmarked), written as a single
+// data-verdict attribute on the note's <g> element instead of
+// multiple classList.toggle calls -- see index.css for the
+// fill/stroke rules keyed off it (Tailwind rose/amber palette,
+// matching the old classes' look for 'wrong'/'out_of_tune_*';
+// 'uncertain' adds no new color at all, geometry only). One attribute
+// write replaces what used to be two classList.toggle calls per
+// element, and that's true per GLYPH element too (see below) -- going
+// from 2 verdict values to 4 made MORE classList churn the obvious
+// risk, so this collapses to the single-attribute form proactively
+// rather than waiting to measure a regression in, per the latency
+// report.
+const VERDICT_ATTR = 'verdict';
+
+// Shape glyphs (× for a wrong note, a triangle for out-of-tune --
+// pointing up for sharp/high, down for flat/low via a CSS transform
+// on the SAME polygon, so there is still only one shape element per
+// direction, not two) — colorblind-safe mode's primary distinguishing
+// signal for this pair, not a nice-to-have: a CVD simulation check
+// found rose-500/amber-500 (and their -600 stroke shades) only
+// ~13-17° apart in hue in the colorblind-safe palette, and measured
+// as low as ΔE 8-13 in CIELAB under full deuteranopia — below the
+// ~15 margin the info/accent pair cleared comfortably. See the
+// visibility rule in index.css: these render only under
+// [data-color-vision="colorblind-safe"], driven by the SAME
+// data-verdict attribute (set unconditionally regardless of mode, so
+// there's no mode-check anywhere on the verdict-painting hot path --
+// only the CSS decides whether it's ever actually painted).
+const GLYPH_CLASS = 'maistro-glyph';
+const GLYPH_OFFSET_ABOVE_NOTE_PX = 13;
 
 // ------------------------------------------------------------------
 // Wrong-note paint latency instrumentation (verification only)
@@ -649,6 +676,17 @@ export default function ScoreViewer() {
   // previous element reference.
   const noteIndexElementMapRef = useRef({});
 
+  // note_index -> { wrong, outOfTune } glyph <g> elements in the
+  // overlay below (see glyphOverlayRef / buildNoteGlyphOverlay).
+  // Rebuilt at the exact same points as noteIndexElementMapRef,
+  // since it's derived from the same note geometry.
+  const glyphElementMapRef = useRef({});
+
+  // Imperatively-managed <svg> overlay holding every note's glyph
+  // pair — not React-rendered content, so rebuilding it never
+  // re-renders this component (same reasoning as noteIndexElementMapRef).
+  const glyphOverlayRef = useRef(null);
+
   // Verdicts queued by the maistro:note-verdict window event,
   // flushed in a single requestAnimationFrame callback — see
   // queueVerdictPaint. Several verdicts landing in the same frame
@@ -721,6 +759,16 @@ export default function ScoreViewer() {
     practiceClockRef.current = null;
     setMeasureHighlight(null);
     noteIndexElementMapRef.current = {};
+    glyphElementMapRef.current = {};
+
+    if (glyphOverlayRef.current) {
+      while (glyphOverlayRef.current.firstChild) {
+        glyphOverlayRef.current.removeChild(
+          glyphOverlayRef.current.firstChild,
+        );
+      }
+    }
+
     clearPlaybackPosition();
     markElementMapNotReady();
 
@@ -1063,6 +1111,118 @@ export default function ScoreViewer() {
   }
 
   /**
+   * Builds the colorblind-safe shape-glyph overlay: for every note in
+   * noteIndexElementMap, ONE <g class="maistro-glyph"> positioned
+   * centered above that note's bounding box (same scrollBox-relative
+   * coordinate conversion computeMeasureHighlights uses), containing
+   * both shape children (× and triangle) so a single data-verdict
+   * attribute on the group -- set in applyNoteVerdicts /
+   * flushPendingVerdictPaints -- picks which one CSS shows, and
+   * whether the triangle points up or down (see index.css). Rebuilt
+   * at the same points as noteIndexElementMapRef (initial render,
+   * resize, stale-map refresh) since note positions come from the
+   * same geometry pass.
+   *
+   * Visibility/shape/direction all come from that one attribute write
+   * — this function only ever runs at render/resize time, never per
+   * frame, so none of the getBoundingClientRect calls here land
+   * anywhere near the verdict-painting hot path.
+   */
+  function buildNoteGlyphOverlay(noteIndexElementMap, scrollBox) {
+    const svg = glyphOverlayRef.current;
+
+    glyphElementMapRef.current = {};
+
+    if (!svg || !scrollBox) return;
+
+    while (svg.firstChild) {
+      svg.removeChild(svg.firstChild);
+    }
+
+    const scrollRect = scrollBox.getBoundingClientRect();
+
+    svg.setAttribute('width', String(scrollBox.scrollWidth));
+    svg.setAttribute('height', String(scrollBox.scrollHeight));
+
+    function makeCrossShape() {
+      const path = document.createElementNS(
+        'http://www.w3.org/2000/svg',
+        'path',
+      );
+
+      path.setAttribute('class', 'glyph-x');
+
+      path.setAttribute(
+        'd',
+        'M-4,-4 L4,4 M-4,4 L4,-4',
+      );
+
+      path.setAttribute('stroke-width', '2.25');
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('fill', 'none');
+
+      return path;
+    }
+
+    // Symmetric around its own origin (unlike the original -5/+4
+    // points) so the CSS scaleY(-1) flip used for the flat/low
+    // direction produces an exact mirror image, not a 1px-off one.
+    function makeTriangleShape() {
+      const polygon = document.createElementNS(
+        'http://www.w3.org/2000/svg',
+        'polygon',
+      );
+
+      polygon.setAttribute('class', 'glyph-triangle');
+
+      polygon.setAttribute(
+        'points',
+        '0,-4.5 4.5,4.5 -4.5,4.5',
+      );
+
+      return polygon;
+    }
+
+    Object.entries(noteIndexElementMap).forEach(
+      ([noteIndex, elements]) => {
+        const rect = boundingRectFromElements(elements);
+
+        if (!rect) return;
+
+        const centerX =
+          rect.left -
+          scrollRect.left +
+          scrollBox.scrollLeft +
+          (rect.right - rect.left) / 2;
+
+        const topY =
+          rect.top -
+          scrollRect.top +
+          scrollBox.scrollTop -
+          GLYPH_OFFSET_ABOVE_NOTE_PX;
+
+        const glyph = document.createElementNS(
+          'http://www.w3.org/2000/svg',
+          'g',
+        );
+
+        glyph.setAttribute('class', GLYPH_CLASS);
+        glyph.appendChild(makeCrossShape());
+        glyph.appendChild(makeTriangleShape());
+
+        glyph.setAttribute(
+          'transform',
+          `translate(${centerX}, ${topY})`,
+        );
+
+        svg.appendChild(glyph);
+
+        glyphElementMapRef.current[noteIndex] = glyph;
+      },
+    );
+  }
+
+  /**
    * Bulk repaint: (re)applies every verdict currently in the store
    * against whatever's currently in noteIndexElementMapRef. Used only
    * for the handful of moments a FULL repaint is needed — right after
@@ -1082,16 +1242,22 @@ export default function ScoreViewer() {
         const verdict = verdicts?.[noteIndex];
 
         elements.forEach((element) => {
-          element.classList.toggle(
-            WRONG_NOTE_CLASS,
-            verdict === 'wrong',
-          );
-
-          element.classList.toggle(
-            OUT_OF_TUNE_CLASS,
-            verdict === 'out_of_tune',
-          );
+          if (verdict) {
+            element.dataset[VERDICT_ATTR] = verdict;
+          } else {
+            delete element.dataset[VERDICT_ATTR];
+          }
         });
+
+        const glyph = glyphElementMapRef.current[noteIndex];
+
+        if (glyph) {
+          if (verdict) {
+            glyph.dataset[VERDICT_ATTR] = verdict;
+          } else {
+            delete glyph.dataset[VERDICT_ATTR];
+          }
+        }
       },
     );
   }
@@ -1158,6 +1324,11 @@ export default function ScoreViewer() {
         cursorBeatTimelineRef.current,
       );
 
+    buildNoteGlyphOverlay(
+      noteIndexElementMapRef.current,
+      scrollRef.current,
+    );
+
     applyNoteVerdicts(
       useMaistroStore.getState().noteVerdicts,
     );
@@ -1198,9 +1369,27 @@ export default function ScoreViewer() {
       }
 
       elements.forEach((element) => {
-        element.classList.toggle(WRONG_NOTE_CLASS, verdict === 'wrong');
-        element.classList.toggle(OUT_OF_TUNE_CLASS, verdict === 'out_of_tune');
+        if (verdict) {
+          element.dataset[VERDICT_ATTR] = verdict;
+        } else {
+          delete element.dataset[VERDICT_ATTR];
+        }
       });
+
+      // Same O(1) attribute write as above, on the pre-built glyph
+      // group for this note — no geometry work here, see
+      // buildNoteGlyphOverlay. Whether this is ever actually visible
+      // depends only on the data-color-vision attribute via CSS;
+      // writing it unconditionally costs nothing when it isn't shown.
+      const glyph = glyphElementMapRef.current[noteIndex];
+
+      if (glyph) {
+        if (verdict) {
+          glyph.dataset[VERDICT_ATTR] = verdict;
+        } else {
+          delete glyph.dataset[VERDICT_ATTR];
+        }
+      }
 
       if (typeof decidedAtMs === 'number') {
         recordVerdictLatencySample(
@@ -1526,6 +1715,11 @@ export default function ScoreViewer() {
               cursorBeatTimelineRef.current,
             );
 
+          buildNoteGlyphOverlay(
+            noteIndexElementMapRef.current,
+            scrollRef.current,
+          );
+
           applyNoteVerdicts(
             useMaistroStore.getState().noteVerdicts,
           );
@@ -1707,6 +1901,11 @@ export default function ScoreViewer() {
             osmd,
             cursorBeatTimelineRef.current,
           );
+
+        buildNoteGlyphOverlay(
+          noteIndexElementMapRef.current,
+          scrollBox,
+        );
 
         applyNoteVerdicts(
           useMaistroStore.getState().noteVerdicts,
@@ -1902,7 +2101,7 @@ export default function ScoreViewer() {
   if (!sheet) {
     return (
       <section className="rounded-2xl border border-slate-800/70 bg-slate-900/40 p-6">
-        <h2 className="text-lg font-semibold text-white">
+        <h2 className="text-lg font-semibold text-ink-strong">
           Score Viewer
         </h2>
 
@@ -1924,7 +2123,7 @@ export default function ScoreViewer() {
             OMR Accuracy Disclaimer
           </p>
 
-          <h2 className="mb-3 text-xl font-bold text-white">
+          <h2 className="mb-3 text-xl font-bold text-ink-strong">
             This sheet was classified as{' '}
             {sheet.difficulty_label}.
           </h2>
@@ -1962,7 +2161,7 @@ export default function ScoreViewer() {
             onClick={() =>
               setDisclaimerAccepted(true)
             }
-            className="rounded-lg bg-amber-500 px-4 py-3 font-semibold text-white hover:bg-amber-400"
+            className="maistro-solid-btn rounded-lg bg-amber-500 px-4 py-3 font-semibold text-on-amber hover:bg-amber-400"
           >
             I understand, render the sheet
           </button>
@@ -1993,7 +2192,10 @@ export default function ScoreViewer() {
 
       <div
         ref={scrollRef}
-        className="relative w-full min-w-0 min-h-[280px] flex-1 overflow-y-auto overflow-x-hidden rounded-xl border border-slate-800/50 bg-white"
+        // isolate: keeps the overlays' z-60..z-120 (and the OSMD
+        // cursor's) inside the score, so popovers outside it paint
+        // above them.
+        className="relative isolate w-full min-w-0 min-h-[280px] flex-1 overflow-y-auto overflow-x-hidden rounded-xl border border-slate-800/50 bg-white"
       >
         <div
           ref={containerRef}
@@ -2057,6 +2259,22 @@ export default function ScoreViewer() {
             ))}
           </svg>
         )}
+
+        {/* Colorblind-safe shape glyphs (× for wrong, a triangle for
+            out-of-tune -- pointing up for sharp/high, down for
+            flat/low) — see buildNoteGlyphOverlay. Content is managed
+            entirely imperatively (never React-rendered), same as
+            noteIndexElementMapRef; this element only exists as a
+            container. Rendering, shape and direction are all gated
+            purely by CSS (see index.css) on data-color-vision and
+            each glyph group's own data-verdict attribute, so nothing
+            here needs to know which color-vision mode or verdict is
+            active. */}
+        <svg
+          ref={glyphOverlayRef}
+          className="pointer-events-none absolute left-0 top-0 z-[115]"
+          aria-hidden="true"
+        />
 
         <div
           ref={indicatorRef}

@@ -1074,6 +1074,11 @@ def _build_pitch_messages(
 
         "is_correct": is_correct,
         "pitch_direction": pitch_direction,
+        # Signed cents (concert pitch vs. detected), not just the high/low boolean
+        # pitch_direction already carries -- the frontend's live-status readout shows
+        # this number directly (Controls.jsx); it was computed above but never
+        # actually put on the wire before.
+        "cent_diff": cent_diff,
 
         "note_index": note_index,
         "timestamp": elapsed,
@@ -1137,6 +1142,14 @@ def _build_pitch_messages(
                 "written_freq": written_freq,
 
                 "actual_freq": frequency,
+                # The played note's own name, same frequency_to_note_name conversion
+                # pitch_update's "note_name" already uses -- lets the UI say "played
+                # G#4" instead of only a raw Hz number next to the expected note.
+                "played_note": frequency_to_note_name(frequency),
+
+                # Signed cents off, not just "too high"/"too low" -- see pitch_update's
+                # own cent_diff above for the same reasoning.
+                "cent_diff": cent_diff,
 
                 "instrument": instrument,
                 "instrument_label": instrument_label,

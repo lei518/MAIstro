@@ -39,13 +39,13 @@ export default function Metronome() {
 
   return (
     <section className="rounded-2xl bg-slate-900/80 p-4 shadow-lg">
-      <h2 className="mb-3 text-xl font-semibold text-white">Metronome</h2>
+      <h2 className="mb-3 text-xl font-semibold text-ink-strong">Metronome</h2>
       <div className="flex items-center justify-between rounded-xl border border-slate-700 p-3">
         <div>
-          <p className="text-3xl font-bold text-white">{tempo}</p>
+          <p className="text-3xl font-bold text-ink-strong">{tempo}</p>
           <p className="text-sm text-slate-400">BPM • Tone.js click</p>
         </div>
-        <button disabled={!session || !enableMetronome} onClick={running ? stop : start} className="rounded-lg bg-sky-500 px-4 py-2 font-semibold text-white hover:bg-sky-400">
+        <button disabled={!session || !enableMetronome} onClick={running ? stop : start} className="maistro-solid-btn rounded-lg bg-sky-500 px-4 py-2 font-semibold text-on-sky hover:bg-sky-400">
           {running ? 'Stop Click' : 'Start Click'}
         </button>
       </div>

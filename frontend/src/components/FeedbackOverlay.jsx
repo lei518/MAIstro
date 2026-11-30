@@ -23,7 +23,7 @@ export default function FeedbackOverlay() {
         {stats && (
           <div className="rounded-xl border border-emerald-400/20 bg-emerald-500/5 p-4">
             <div className="mb-1 flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">
+              <h3 className="text-sm font-semibold text-ink-strong">
                 Practice Result
               </h3>
 
