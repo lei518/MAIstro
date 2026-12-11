@@ -33,7 +33,8 @@ export default function FeedbackOverlay() {
             </div>
 
             <p className="text-xs text-slate-400">
-              {stats.mistakes_count ?? 0} mistakes ·{' '}
+              {stats.mistakes_count ?? 0} wrong ·{' '}
+              {stats.notes_missed ?? 0} missed ·{' '}
               {stats.timing_drift_ms != null
                 ? `${Math.round(stats.timing_drift_ms)}ms drift`
                 : '-- drift'}

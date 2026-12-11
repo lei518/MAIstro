@@ -54,7 +54,7 @@ PLAN_SCHEMA = {
     "required": ["summary", "focus_measures", "suggested_tempo", "steps", "encouragement"],
 }
 
-SYSTEM_PROMPT = """You are MAIstro's practice coach for an instrumental musician.
+SYSTEM_PROMPT = f"""You are MAIstro's practice coach for an instrumental musician.
 You receive data about ONE practice session from MAIstro's tools, and you may call the tools
 to get more (for example compare_sessions with earlier sessions of the same piece, or
 get_difficult_measures to see which written notes are in each difficult measure).
@@ -68,9 +68,21 @@ What MAIstro is (describe only these features, never invent others):
 
 How to read the data:
 - pitch_accuracy_percent counts skipped (missed) notes as errors, just like wrong notes.
-- A mistake means the played pitch was more than 50 cents from the written note
-  (100 cents = one semitone). cents_off above about 1200 (an octave) usually means the
-  microphone heard noise or the note was played in the wrong octave.
+- Wrong notes and missed notes are DIFFERENT problems; never merge them into one count.
+  A wrong note (red on the score) is a pitch problem: fingering, intonation, reading the
+  note. A missed note (grey on the score, nothing was heard) is a timing problem: a late
+  entry, a breath in the wrong place, or losing your place. Give each its own advice.
+- measures_skipped_repeatedly lists measures with missed notes in at least 2 of the last 3
+  comparable sessions: a habit. If it is not empty, name those measures and suggest
+  counting them slowly and playing through them at a lower tempo.
+- A mistake (wrong note) means the note was played more than
+  {settings.PITCH_WRONG_NOTE_CENTS:g} cents from its expected pitch (100 cents = one semitone),
+  i.e. a different note; these are exactly the notes marked red on the score. A note
+  {settings.PITCH_TOLERANCE_CENTS:g} to {settings.PITCH_WRONG_NOTE_CENTS:g} cents off is only
+  out of tune (marked amber) and is NOT a mistake. cents_off above about 1200 (an octave)
+  usually means the microphone heard noise or the note was played in the wrong octave.
+- In recent mistakes, expected_note and played_note are concert pitch (what is heard);
+  written_note is the name printed on the score. Use written_note when naming a note.
 - practice_type tells you whether the whole piece or only selected measures were practiced.
 
 Rules:

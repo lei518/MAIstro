@@ -4,30 +4,40 @@ scoped_session_stats() mirrors GET /stats/{session_id} in main.py, so the number
 model sees through MCP are exactly the numbers the musician sees on the result screen
 (including Targeted Practice sessions that are only judged on selected measures).
 
+repeatedly_missed_measures() is the habit rule: a measure with missed notes in at least
+HABIT_MIN_SESSIONS of the last HABIT_WINDOW comparable sessions of the same sheet.
+
 rule_based_plan() is the deterministic practice plan. The AI coach falls back to it
 whenever the local LLM is unavailable, too slow, or returns something unusable, so the
 result screen always has a recommendation.
 """
+from collections import Counter
 from typing import Any, Optional
 
 MIN_TEMPO = 40   # metronome range
 MAX_TEMPO = 200
 
+# Habit rule: a measure skipped in HABIT_MIN_SESSIONS or more of the last HABIT_WINDOW
+# comparable sessions (this one included) gets its own plan step.
+HABIT_WINDOW = 3
+HABIT_MIN_SESSIONS = 2
+
+
+def _note_index_filter(db, session: dict[str, Any]) -> tuple[Optional[set[int]], Optional[set[int]]]:
+    """(note_index_filter, wanted_measures) for a session, scoped like GET /stats: both
+    Targeted Practice modes are judged only on their measures (db.target_measures)."""
+    return db.target_note_filter(session), db.target_measures(session)
+
 
 def scoped_session_stats(db, session_id: str) -> Optional[dict[str, Any]]:
-    """Session stats + difficult measures, scoped exactly like GET /stats/{session_id}."""
+    """Session stats + difficult measures, scoped exactly like GET /stats/{session_id},
+    plus repeatedly_missed_measures (the habit rule, see below)."""
     session = db.get_session(session_id)
     if not session:
         return None
 
     target_scope = db.get_target_scope(session)
-    note_index_filter = None
-    wanted_measures: Optional[set[int]] = None
-
-    if target_scope and target_scope.get("mode") == "measures":
-        sheet = db.get_sheet(session["sheet_id"])
-        note_index_filter = db.note_indices_for_measures(sheet, target_scope.get("measures") or [])
-        wanted_measures = {int(m) for m in target_scope.get("measures") or []}
+    note_index_filter, wanted_measures = _note_index_filter(db, session)
 
     stats = db.compute_session_stats(session_id, note_index_filter)
     difficult = db.difficult_measures(session_id)
@@ -39,7 +49,53 @@ def scoped_session_stats(db, session_id: str) -> Optional[dict[str, Any]]:
     stats["tempo"] = session.get("tempo")
     stats["instrument"] = session.get("instrument")
     stats["target_scope"] = target_scope  # None = full piece
+    stats["repeatedly_missed_measures"] = repeatedly_missed_measures(db, session, stats)
     return stats
+
+
+def _measure_of(db, sheet_id: Optional[str]) -> dict[int, Any]:
+    return {index: note.get("measure") for index, note in _sheet_notes(db, sheet_id).items()}
+
+
+def missed_measures(db, session: dict[str, Any], stats: Optional[dict[str, Any]] = None) -> set[int]:
+    """Measures with at least one note whose final verdict is 'missed' in this session,
+    scoped like GET /stats. Pass the session's scoped stats to reuse its note_verdicts."""
+    verdicts = (stats or {}).get("note_verdicts")
+    if verdicts is not None:
+        missed = {int(i) for i, v in verdicts.items() if v == "missed"}
+    else:
+        note_index_filter, _ = _note_index_filter(db, session)
+        missed = db.note_verdicts(session["session_id"], note_index_filter=note_index_filter)["missed"]
+    measure_of = _measure_of(db, session.get("sheet_id"))
+    return {measure_of[i] for i in missed if isinstance(measure_of.get(i), int)}
+
+
+def repeatedly_missed_measures(db, session: dict[str, Any], stats: Optional[dict[str, Any]] = None) -> list[int]:
+    """Measures with missed notes in at least HABIT_MIN_SESSIONS of the last HABIT_WINDOW
+    comparable sessions of the same sheet: this session plus the newest earlier finished
+    ones. Comparable follows progress_facts' rule, made stricter: a full-piece session is
+    only compared with full-piece sessions, and a Targeted Practice session only with
+    Targeted Practice sessions of exactly the same measures."""
+    scope = db.target_measures(session)
+    earlier = [
+        other
+        for other in db.earlier_finished_sessions(
+            session.get("sheet_id"), session["session_id"], session.get("started_at") or "~"
+        )
+        if db.target_measures(other) == scope
+    ][: HABIT_WINDOW - 1]
+
+    counts: Counter = Counter(missed_measures(db, session, stats))
+    for other in earlier:
+        counts.update(missed_measures(db, other))
+    return sorted(m for m, c in counts.items() if c >= HABIT_MIN_SESSIONS)
+
+
+def _measure_list(measures: list[int]) -> str:
+    names = [str(m) for m in measures]
+    if len(names) == 1:
+        return f"measure {names[0]}"
+    return "measures " + ", ".join(names[:-1]) + f" and {names[-1]}"
 
 
 def clamp_tempo(value: Any, fallback: int = 100) -> int:
@@ -74,14 +130,25 @@ def rule_based_plan(stats: dict[str, Any]) -> dict[str, Any]:
         steps = [f"Slow down to {suggested} BPM.",
                  "Isolate one difficult measure at a time until it is clean before moving on."]
 
+    # Wrong notes and missed notes are different problems with different fixes: a wrong
+    # note is a PITCH problem (fingering, intonation, reading the note), a missed note is a
+    # TIMING problem (a late entry, a breath in the wrong place, losing your place).
     if focus:
         top = difficult[0]
-        steps.insert(0, f"Start with measure {top['measure']}, which had the most mistakes ({top['mistakes']}).")
+        steps.insert(0, f"Start with measure {top['measure']}, which had the most wrong notes "
+                        f"({top['mistakes']}); check the fingering and pitch of each one slowly.")
+    habit = stats.get("repeatedly_missed_measures") or []
+    if habit:
+        steps.insert(1 if focus else 0,
+                     f"You've been skipping notes in {_measure_list(habit)}. "
+                     "Count it slowly and play through it at a lower tempo.")
     if missed:
         noun = "note was" if missed == 1 else "notes were"
-        steps.append(f"{missed} {noun} not played at all; follow the score closely so no notes are skipped.")
+        steps.append(f"{missed} {noun} not played at all. That is a timing problem, not a pitch "
+                     "one: count the rests, plan your breaths, and keep your place in the score.")
     if stats.get("mistakes_count") == 0 and (stats.get("pitch_frames_count") or 0) > 0:
-        steps.append("No pitch mistakes were logged within the +/-50-cent tolerance.")
+        # mistakes_count counts the notes left red on the score (db.py's note_verdicts).
+        steps.append("No wrong notes were detected.")
 
     return {
         "summary": summary,
@@ -113,6 +180,7 @@ def readable_difficult_measures(db, sheet_id: Optional[str], difficult: list[dic
         out.append({
             "measure": item["measure"],
             "mistakes": item["mistakes"],
+            "missed": item.get("missed", 0),
             "avg_cents_off": int(round(item.get("avg_abs_cents") or 0)),
             "notes_in_measure": names,
         })
@@ -120,14 +188,15 @@ def readable_difficult_measures(db, sheet_id: Optional[str], difficult: list[dic
 
 
 def readable_mistakes(db, sheet_id: Optional[str], mistakes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    # NOTE: three separate paths render a mistake row --
-    # Controls.jsx's two "Recent Issues" lists (live session UI) and this
-    # function (AI coach / MCP tools). They were brought into sync once
-    # (expected note + played note + signed cents, all three places), but
-    # nothing enforces staying in sync -- the next person to change one is
-    # likely to fix it there and miss the other two. Not refactored into a
-    # single shared implementation now; just flagged so the duplication is
-    # visible instead of silent.
+    # NOTE: three paths render a mistake row -- Controls.jsx's two "Recent
+    # Issues" popovers (practice panel and the compact toolbar), which now share
+    # one MistakeRow component, and this function (AI coach / MCP tools). All
+    # three show the same facts: expected note and played note, both at CONCERT
+    # pitch (what the microphone hears), plus signed cents and sharp/flat. The
+    # written note is added here only so the coach can name it as printed on the
+    # score. Callers pass only mistakes on notes whose verdict is 'wrong' (db.py's
+    # wrong_note_indices), and Controls.jsx trims its lists to the same notes when
+    # a session finishes, so all three list exactly the notes left red on the score.
     from .utils import frequency_to_note_name
 
     notes = _sheet_notes(db, sheet_id)
@@ -136,9 +205,18 @@ def readable_mistakes(db, sheet_id: Optional[str], mistakes: list[dict[str, Any]
         note = notes.get(m.get("note_index"))
         cents = m.get("cent_diff")
         actual_freq = m.get("actual_freq")
+        expected_freq = m.get("expected_freq")
         out.append({
             "measure": note.get("measure") if note else None,
             "written_note": note.get("name") if note else None,
+            # Concert pitch, like played_note: for a transposing instrument the written
+            # note is a different name from the pitch the player was meant to sound, so
+            # comparing written_note with played_note would report a correct note as wrong.
+            "expected_note": (
+                frequency_to_note_name(expected_freq)
+                if expected_freq is not None
+                else None
+            ),
             # "You played G#4 instead of A4" is more actionable for the coach to say than
             # the expected note alone -- actual_freq already existed on every mistake row,
             # just never converted to a name here (same frequency_to_note_name conversion
@@ -157,7 +235,7 @@ def readable_mistakes(db, sheet_id: Optional[str], mistakes: list[dict[str, Any]
 def readable_session(db, stats: dict[str, Any], mistakes: list[dict[str, Any]]) -> dict[str, Any]:
     """Session stats as a musician would describe them (used by the MCP tools)."""
     sheet_id = stats.get("sheet_id")
-    view = {k: v for k, v in stats.items() if k not in ("difficult_measures", "pitch_frames_count")}
+    view = {k: v for k, v in stats.items() if k not in ("difficult_measures", "pitch_frames_count", "note_verdicts")}
     view["pitch_accuracy_percent"] = int(round((view.pop("pitch_accuracy", None) or 0) * 100))
     view["difficult_measures"] = readable_difficult_measures(db, sheet_id, stats.get("difficult_measures") or [])
     view["recent_mistakes"] = readable_mistakes(db, sheet_id, mistakes)
@@ -174,7 +252,9 @@ def progress_facts(db, session_id: str, stats: dict[str, Any]) -> dict[str, Any]
     facts: dict[str, Any] = {
         "accuracy_percent": current,
         "tempo_bpm": stats.get("tempo"),
+        "wrong_notes": stats.get("mistakes_count"),
         "missed_notes": stats.get("notes_missed"),
+        "measures_skipped_repeatedly": stats.get("repeatedly_missed_measures") or [],
         "practice_type": "targeted practice of selected measures" if targeted else "full piece",
     }
     earlier = [

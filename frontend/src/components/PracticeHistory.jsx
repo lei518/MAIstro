@@ -101,7 +101,8 @@ function PracticeSessionCard({ session }) {
             </p>
 
             <p className="mt-2 text-xs text-slate-400">
-                {session.mistakes_count ?? 0} mistakes ·{' '}
+                {session.mistakes_count ?? 0} wrong ·{' '}
+                {session.notes_missed ?? 0} missed ·{' '}
                 {formatTimingDrift(session.timing_drift_ms)} drift ·{' '}
                 {formatDuration(session.started_at, session.ended_at)}
             </p>

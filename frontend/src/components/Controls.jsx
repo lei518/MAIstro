@@ -17,7 +17,10 @@ import { useMaistroStore } from '../store.js';
 import { getInstrument, getTuningHint } from '../constants/instruments.js';
 import {
   NOTE_VERDICT_CONFIDENCE_MIN,
+  NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE,
+  NOTE_VERDICT_CONSECUTIVE_WRONG,
   PITCH_TOLERANCE_CENTS,
+  applyVerdictThresholds,
 } from '../constants/pitchThresholds.js';
 import { getPlaybackPosition } from '../utils/playbackPosition.js';
 import { registerAudioClock } from '../utils/audioClock.js';
@@ -109,8 +112,8 @@ let micStreamPaused = false;
 // Moved to constants/pitchThresholds.js (same value, imported below)
 // so the feedback-redesign presentation layer (PitchMeter, the live
 // status region) reads this exact number instead of guessing its own
-// copy. That module is now the single source; this file imports it
-// like everything else that needs it.
+// copy. This file imports it like everything else that needs it; the
+// value itself comes from backend/settings.py at session start.
 
 // Raised back to 2 (from 1) for the hardware (Raspberry Pi I2S mic) audio
 // source. The 1-frame rule was tuned for the browser's AudioWorkletNode
@@ -124,16 +127,14 @@ let micStreamPaused = false;
 // correctly excluded them. The 2 genuinely wrong notes in that same
 // session had 10/10 and 20/23 wrong readings, comfortably clearing 2
 // consecutive frames. This still lands well under a note's duration; it
-// is NOT the same "wait for a majority" rule the practice result uses
-// (see the comment above this block) -- it is one extra frame's worth of
-// confirmation, not a different algorithm.
-const NOTE_VERDICT_CONSECUTIVE_WRONG = 2;
-
-// Same confirmation count, for the milder amber (out-of-tune, same note) tier -- see
-// PITCH_WRONG_NOTE_CENTS in backend/settings.py and pitch_severity on the pitch_update
-// message. Kept as its own constant (rather than reusing the one above) so the two tiers
-// can be tuned independently if real playing data shows they need different values.
-const NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE = 2;
+// is one extra frame's worth of confirmation, not a different algorithm.
+//
+// The practice result now scores a note as wrong by this SAME rule (backend
+// db.py replay_note_verdict), so a note painted red always counts as a
+// mistake. NOTE_VERDICT_CONSECUTIVE_WRONG and the separate amber count
+// NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE are owned by backend/settings.py and
+// arrive with the session-start response (see applyVerdictThresholds in
+// constants/pitchThresholds.js, imported above).
 
 let noteFrameStreaks = {}; // { [noteIndex]: { outOfTune, wrongNote } consecutive-frame counts }
 
@@ -257,10 +258,16 @@ function cancelQueuedUiUpdates() {
 // that tier. 'uncertain' sits below both real verdicts (see
 // finalizeUncertainVerdict) so it can fill the gap when nothing else
 // ever fired, but never overwrites a real one decided either before
-// or after it.
+// or after it. 'missed' (nothing heard while the note was due) is only
+// ever painted on finish, from the backend's final verdicts (see
+// reconcileNoteVerdicts) -- the live stream can't know a note was
+// missed until its window plus the late allowance has passed. It sits
+// just below 'wrong', so a missed mark can never overwrite a red one.
 function verdictTier(verdict) {
   switch (verdict) {
     case 'wrong':
+      return 4;
+    case 'missed':
       return 3;
     case 'out_of_tune_high':
     case 'out_of_tune_low':
@@ -321,6 +328,76 @@ function finalizeUncertainVerdict(noteIndex) {
       },
     }),
   );
+}
+
+// Final verdicts that leave a mark on the score. 'correct' is never painted.
+// 'missed' is painted only here, on finish (grey hollow notehead + ring
+// glyph, see index.css), never during live play.
+const PAINTED_FINAL_VERDICTS = new Set([
+  'wrong',
+  'missed',
+  'out_of_tune_high',
+  'out_of_tune_low',
+  'uncertain',
+]);
+
+// When a session finishes, repaint the score from the practice result's
+// note_verdicts (GET /stats, see backend db.py note_verdicts) through the same
+// setNoteVerdict + maistro:note-verdict path the live marking uses, so the
+// marks left on the score are exactly the notes the result counted: red ==
+// mistakes_count. The live marks use the same rule and thresholds, so this
+// normally changes nothing; it settles the few notes where the result knows
+// more than the live stream did (a note with nothing heard in its own time
+// window is marked 'missed'; a Targeted Practice session is only judged on its
+// selected measures; 'uncertain' is judged on the result's confidence bar).
+// Not sticky in general -- the final verdict replaces whatever was painted
+// live -- except that a red mark is never replaced by a missed one: the
+// backend already ranks wrong above missed, and verdictTier is checked here
+// too so the score can't show it otherwise.
+// note_verdicts is null in the backend's frame mode, which has no per-note
+// verdicts, so the live marks are kept as they are then.
+function reconcileNoteVerdicts(finalVerdicts) {
+  if (!finalVerdicts) return;
+
+  const { noteVerdicts, setNoteVerdict } = useMaistroStore.getState();
+
+  const keys = new Set([
+    ...Object.keys(noteVerdicts),
+    ...Object.keys(finalVerdicts),
+  ]);
+
+  keys.forEach((key) => {
+    const finalVerdict = finalVerdicts[key];
+    let next = PAINTED_FINAL_VERDICTS.has(finalVerdict)
+      ? finalVerdict
+      : null;
+
+    if (
+      next === 'missed' &&
+      verdictTier(noteVerdicts[key]) > verdictTier('missed')
+    ) {
+      next = noteVerdicts[key];
+    }
+
+    if ((noteVerdicts[key] ?? null) === next) return;
+
+    const noteIndex = Number(key);
+
+    setNoteVerdict(noteIndex, next);
+
+    window.dispatchEvent(
+      new CustomEvent('maistro:note-verdict', {
+        detail: {
+          noteIndex,
+          // null clears the mark (see ScoreViewer flushPendingVerdictPaints).
+          verdict: next,
+          // Not a live decision: keep it out of the latency samples.
+          decidedAtMs: null,
+          isFirstBar: isNoteInFirstBar(noteIndex),
+        },
+      }),
+    );
+  });
 }
 
 function recordNoteVerdictFrame(msg) {
@@ -1016,6 +1093,55 @@ function resumeMetronomeLoop() {
   });
 }
 
+// One "Recent Issues" row, shared by both Recent Issues popovers below (the
+// practice panel and the compact toolbar) so they cannot drift apart. Same facts
+// as backend practice_rules.py readable_mistakes (the AI coach / MCP view):
+// expected and played note at concert pitch, signed cents, sharp/flat.
+function MistakeRow({ mistake }) {
+  return (
+    <div className="mb-2 last:mb-0 rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-100">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-medium">
+          {mistake.note_name ||
+            mistake.expected_note ||
+            `Note ${mistake.note_index ?? '--'}`}
+        </span>
+
+        {mistake.pitch_direction && (
+          <span className="text-xs text-rose-300">
+            {mistake.pitch_direction === 'high'
+              ? 'High'
+              : mistake.pitch_direction === 'low'
+                ? 'Low'
+                : mistake.pitch_direction}
+          </span>
+        )}
+      </div>
+
+      {/* "Expected A4, played G#4, 112 cents flat" -- position alone (the old
+          generic mistake.message) doesn't tell a musician what to actually do
+          about it; these three figures already existed in the backend
+          comparison, just never reached this row. */}
+      {mistake.expected_note &&
+      mistake.played_note &&
+      mistake.cent_diff != null ? (
+        <p className="mt-1 text-xs text-rose-200/70">
+          Expected {mistake.expected_note}, played{' '}
+          {mistake.played_note},{' '}
+          {Math.abs(Math.round(mistake.cent_diff))} cents{' '}
+          {mistake.cent_diff > 0 ? 'sharp' : 'flat'}
+        </p>
+      ) : (
+        mistake.message && (
+          <p className="mt-1 text-xs text-rose-200/70">
+            {mistake.message}
+          </p>
+        )
+      )}
+    </div>
+  );
+}
+
 function AutoFinishToggle({ checked, onChange }) {
   return (
     <label className="flex items-center gap-2 text-sm text-slate-300">
@@ -1095,7 +1221,6 @@ export default function Controls() {
 
   // Facts about the latest session that the Practice Result needs but
   // the stats response does not carry.
-  const sessionScopeModeRef = useRef(null);
   const endedEarlyRef = useRef(false);
   const wasPausedRef = useRef(false);
 
@@ -1363,10 +1488,13 @@ export default function Controls() {
           targetScope || undefined,
       });
 
+    // Live marking uses the backend's verdict thresholds -- the same ones
+    // the practice result is scored with (backend/settings.py).
+    applyVerdictThresholds(newSession.config?.verdict_thresholds);
+
     cancelQueuedUiUpdates();
 
     setSession(newSession);
-    sessionScopeModeRef.current = targetScope?.mode ?? null;
     wasPausedRef.current = false;
 
     const ws =
@@ -2332,9 +2460,31 @@ export default function Controls() {
           session.session_id,
         );
 
+      // Score marks and Recent Issues follow the result's per-note verdicts,
+      // so what is red on the score is exactly what mistakes_count counts.
+      reconcileNoteVerdicts(fullStats.note_verdicts);
+
+      if (fullStats.note_verdicts) {
+        // Drop any live row still waiting for its UI flush, then keep only
+        // rows for notes the result counted as wrong (the same filter the
+        // coach's readable_mistakes gets, see backend practice_rules.py).
+        cancelQueuedUiUpdates();
+
+        useMaistroStore.setState((state) => ({
+          mistakes: state.mistakes.filter(
+            (mistake) =>
+              fullStats.note_verdicts[mistake.note_index] === 'wrong',
+          ),
+        }));
+      }
+
+      // GET /stats wins over the end response: it is scoped like the result
+      // the coach sees (a Targeted Practice "measures" session is judged only
+      // on its measures) and matches note_verdicts, which the end response's
+      // unscoped figures may not.
       setStats({
-        ...fullStats,
         ...ended,
+        ...fullStats,
       });
     } catch (err) {
       setError(
@@ -2796,50 +2946,10 @@ export default function Controls() {
             >
               <div className="max-h-40 overflow-auto">
                 {mistakes.map((mistake, index) => (
-                  <div
+                  <MistakeRow
                     key={`${mistake.timestamp || 'mistake'}-${index}`}
-                    className="mb-2 last:mb-0 rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-100"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium">
-                        {mistake.note_name ||
-                          mistake.expected_note ||
-                          `Note ${mistake.note_index ?? '--'}`}
-                      </span>
-
-                      {mistake.pitch_direction && (
-                        <span className="text-xs text-rose-300">
-                          {mistake.pitch_direction === 'high'
-                            ? 'High'
-                            : mistake.pitch_direction === 'low'
-                              ? 'Low'
-                              : mistake.pitch_direction}
-                        </span>
-                      )}
-                    </div>
-
-                    {/* "Expected A4, played G#4, 112 cents flat" -- position
-                        alone (the old generic mistake.message) doesn't tell a
-                        musician what to actually do about it; these three
-                        figures already existed in the backend comparison, just
-                        never reached this row. */}
-                    {mistake.expected_note &&
-                    mistake.played_note &&
-                    mistake.cent_diff != null ? (
-                      <p className="mt-1 text-xs text-rose-200/70">
-                        Expected {mistake.expected_note}, played{' '}
-                        {mistake.played_note},{' '}
-                        {Math.abs(Math.round(mistake.cent_diff))} cents{' '}
-                        {mistake.cent_diff > 0 ? 'sharp' : 'flat'}
-                      </p>
-                    ) : (
-                      mistake.message && (
-                        <p className="mt-1 text-xs text-rose-200/70">
-                          {mistake.message}
-                        </p>
-                      )
-                    )}
-                  </div>
+                    mistake={mistake}
+                  />
                 ))}
               </div>
             </Popover>
@@ -3054,47 +3164,10 @@ export default function Controls() {
           >
             <div className="max-h-40 overflow-auto">
               {mistakes.map((mistake, index) => (
-                <div
+                <MistakeRow
                   key={`${mistake.timestamp || 'mistake'}-${index}`}
-                  className="mb-2 last:mb-0 rounded-lg bg-rose-500/10 px-3 py-2 text-sm text-rose-100"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium">
-                      {mistake.note_name ||
-                        mistake.expected_note ||
-                        `Note ${mistake.note_index ?? '--'}`}
-                    </span>
-
-                    {mistake.pitch_direction && (
-                      <span className="text-xs text-rose-300">
-                        {mistake.pitch_direction === 'high'
-                          ? 'High'
-                          : mistake.pitch_direction === 'low'
-                            ? 'Low'
-                            : mistake.pitch_direction}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* "Expected A4, played G#4, 112 cents flat" -- see the
-                      matching comment on the other Recent Issues list above. */}
-                  {mistake.expected_note &&
-                  mistake.played_note &&
-                  mistake.cent_diff != null ? (
-                    <p className="mt-1 text-xs text-rose-200/70">
-                      Expected {mistake.expected_note}, played{' '}
-                      {mistake.played_note},{' '}
-                      {Math.abs(Math.round(mistake.cent_diff))} cents{' '}
-                      {mistake.cent_diff > 0 ? 'sharp' : 'flat'}
-                    </p>
-                  ) : (
-                    mistake.message && (
-                      <p className="mt-1 text-xs text-rose-200/70">
-                        {mistake.message}
-                      </p>
-                    )
-                  )}
-                </div>
+                  mistake={mistake}
+                />
               ))}
             </div>
           </Popover>
@@ -3218,7 +3291,6 @@ export default function Controls() {
         totalMeasures={scoreTimeline.totalMeasures}
         onClose={closeResultModal}
         onStartTargetedPractice={onStartTargetedPractice}
-        isRangeSession={sessionScopeModeRef.current === 'range'}
         endedEarly={endedEarlyRef.current}
         wasPaused={wasPausedRef.current}
       />

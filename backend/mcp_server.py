@@ -20,7 +20,8 @@ from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
-from .db import Database, decode_notes_json
+from . import settings
+from .db import Database, decode_notes_json, wrong_note_indices
 from .practice_rules import (
     readable_difficult_measures,
     readable_session,
@@ -35,8 +36,11 @@ mcp = FastMCP(
         "list_practice_sessions or list_sheets first to find IDs, then use the "
         "other tools for details. pitch_accuracy_percent = notes_correct / notes_total, "
         "so skipped (missed) notes count against accuracy just like wrong notes. "
-        "A pitch mistake means the played note was more than 50 cents from the "
-        "expected note. Difficulty labels come from a rule-based classifier."
+        f"A mistake (wrong note) means the note was played more than "
+        f"{settings.PITCH_WRONG_NOTE_CENTS:g} cents from its expected pitch, the same notes "
+        f"MAIstro marks red on the score; a note {settings.PITCH_TOLERANCE_CENTS:g} to "
+        f"{settings.PITCH_WRONG_NOTE_CENTS:g} cents off is only out of tune and is not a "
+        "mistake. Difficulty labels come from a rule-based classifier."
     ),
     host=os.getenv("MAISTRO_MCP_HOST", "0.0.0.0"),
     port=int(os.getenv("MAISTRO_MCP_PORT", "8001")),
@@ -103,14 +107,16 @@ def get_session_summary(session_id: str) -> dict[str, Any]:
     stats = scoped_session_stats(db, session_id)
     if stats is None:
         return {"error": "session_not_found", "session_id": session_id}
-    return readable_session(db, stats, db.get_recent_mistakes(session_id, limit=12))
+    mistakes = db.get_recent_mistakes(session_id, limit=12, note_indices=wrong_note_indices(stats))
+    return readable_session(db, stats, mistakes)
 
 
 @mcp.tool()
 def get_difficult_measures(session_id: str) -> list[dict[str, Any]]:
-    """Return measures ranked by number of pitch mistakes in one session.
+    """Return measures ranked by number of wrong notes (pitch mistakes) in one session.
 
-    Each item has measure, mistakes, avg_cents_off (how far off pitch on average; 100 cents =
+    Each item has measure, mistakes (wrong notes), missed (notes not played at all in that
+    measure, a timing problem rather than a pitch one), avg_cents_off (how far off pitch on average; 100 cents =
     one semitone) and notes_in_measure (written note names as printed on the score).
     """
     stats = scoped_session_stats(db, session_id)
@@ -164,8 +170,12 @@ def sheet_musicxml(sheet_id: str) -> str:
 
 @mcp.resource("maistro://session/{session_id}/mistakes")
 def session_mistakes(session_id: str) -> str:
-    """Mistakes logged in one session, as JSON."""
-    return json.dumps(db.get_recent_mistakes(session_id, limit=100), indent=2)
+    """Mistakes logged in one session, as JSON (only notes counted as wrong)."""
+    stats = scoped_session_stats(db, session_id)
+    if stats is None:
+        return "[]"
+    mistakes = db.get_recent_mistakes(session_id, limit=100, note_indices=wrong_note_indices(stats))
+    return json.dumps(mistakes, indent=2)
 
 
 if __name__ == "__main__":

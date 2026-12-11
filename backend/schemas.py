@@ -202,6 +202,11 @@ class StatsResponse(BaseModel):
     # insufficient_frame_notes). Whether this also needs closing is a call to make from real
     # session numbers, not a priori.
     notes_insufficient_frames: int = 0
+    # Final verdict per note in scope (note_index -> 'wrong' | 'out_of_tune_high' |
+    # 'out_of_tune_low' | 'correct' | 'missed' | 'uncertain'), the same verdicts behind
+    # mistakes_count and pitch_accuracy (see db.py's note_verdicts). The frontend repaints
+    # the score from it when a session finishes. Null in STATS_MODE=frame.
+    note_verdicts: Optional[dict[int, str]] = None
     notes_correct: Optional[int] = None
     # Reported (pitch_accuracy) is a point estimate between two equally-defensible
     # treatments of an uncertain note, not a ground truth -- see compute_session_stats.

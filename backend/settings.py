@@ -31,7 +31,7 @@ PITCH_TOLERANCE_CENTS = float(os.getenv("MAISTRO_PITCH_TOLERANCE_CENTS", "50"))
 PITCH_WRONG_NOTE_CENTS = float(os.getenv("MAISTRO_PITCH_WRONG_NOTE_CENTS", "100"))
 
 # ---- The four confidence/frame-count thresholds ---------------------------------------
-# Four different numbers gate four different things, in three different files, and they
+# Four different numbers gate four different things, in two different files, and they
 # are NOT the same value on purpose -- documented here, the one place a panelist (or
 # anyone else wondering "why these numbers") would look first, rather than only in chat.
 # Honest answer on provenance: all four were chosen empirically against real playing
@@ -56,28 +56,43 @@ PITCH_WRONG_NOTE_CENTS = float(os.getenv("MAISTRO_PITCH_WRONG_NOTE_CENTS", "100"
 #
 #   STATS_MIN_FRAMES = 4 (db.py)
 #     A note needs at least this many STATS_MIN_CONFIDENCE-or-better readings before
-#     note_results will call it correct or wrong at all -- below this, a note with SOME
-#     confident readings still counts as correct by omission (db.py's
+#     note_results will call it correct at all (a note that met the wrong-note rule
+#     below is wrong however few readings it has, since it was painted red) -- below
+#     this, a note with SOME confident readings still counts as correct by omission (db.py's
 #     insufficient_frame_notes instruments how often this actually happens; it does not
 #     yet affect the ratio -- see that function's docstring).
 #
-#   NOTE_VERDICT_CONFIDENCE_MIN = 0.7 (frontend/src/components/Controls.jsx)
-#     Gates whether a LIVE frame counts toward the on-score red/amber marking a musician
-#     sees DURING practice -- the strictest of the four, deliberately: a mark painted on
-#     the score and then found wrong would undermine the whole feature, more than a
-#     delayed mark would. Lives in the frontend, not here, because it governs a live
-#     per-frame UI decision, not anything persisted -- documented here anyway, since "why
-#     are there three different confidence numbers" is one question, not three.
+#   NOTE_VERDICT_CONFIDENCE_MIN = 0.7 (this file, below)
+#     Gates whether a frame counts toward the red/amber per-note verdict -- the strictest
+#     of the four, deliberately: a mark painted on the score and then found wrong would
+#     undermine the whole feature, more than a delayed mark would. Used by BOTH the live
+#     marking in the frontend (sent to it in the session-start config, see main.py) and
+#     db.py's note_results, so a note painted red during practice and a note counted as a
+#     mistake in the result are decided by the same rule with the same numbers.
 #
-#     Because this live gate (0.7) is STRICTER than the stats gate (0.6), a note can be
-#     marked 'uncertain' on the score in real time (every live frame below 0.7) while still
-#     counting as CORRECT in the end-of-session result (it had readings between 0.6 and
-#     0.7, enough for STATS_MIN_CONFIDENCE but not for NOTE_VERDICT_CONFIDENCE_MIN). This is
-#     a real, visible disagreement between the live and post-hoc paths, not a contradiction
-#     to resolve -- they are answering different questions ("should I paint something on
-#     the score right now" vs. "did this note, on the whole, count as correct") with
-#     different costs for being wrong, so a different bar for each is intentional.
+#     The 'uncertain' tier still differs: live, a note is marked 'uncertain' when every
+#     frame was below this bar; in the result it is only uncertain when every reading was
+#     below STATS_MIN_CONFIDENCE (0.6). When a session finishes, the frontend repaints the
+#     score from the result's note_verdicts, so the marks left on the score always match the
+#     result, whatever was painted live.
 PITCH_CONFIDENCE_MIN = float(os.getenv("MAISTRO_PITCH_CONFIDENCE_MIN", "0.30"))
+
+# ---- Per-note verdict (red = wrong note, amber = out of tune) ---------------------------
+# The ONE rule for "this note was wrong", shared by the live score marking (frontend, which
+# receives these values in the session-start config) and the practice result (db.py's
+# note_results / note_verdicts). Replayed over a note's frames in arrival order, counting
+# only frames with confidence >= NOTE_VERDICT_CONFIDENCE_MIN:
+#   * an in-tune frame resets both streaks;
+#   * a wrong_note frame (|cents| > PITCH_WRONG_NOTE_CENTS) adds to both streaks;
+#   * an out_of_tune frame adds to the amber streak only (it does not reset the red one).
+# The note is WRONG (red, counts as a mistake) once the red streak reaches
+# NOTE_VERDICT_CONSECUTIVE_WRONG; otherwise OUT OF TUNE (amber, not a mistake) once the
+# amber streak reaches NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE. Worst tier reached wins.
+NOTE_VERDICT_CONFIDENCE_MIN = float(os.getenv("MAISTRO_NOTE_VERDICT_CONFIDENCE_MIN", "0.7"))
+NOTE_VERDICT_CONSECUTIVE_WRONG = int(os.getenv("MAISTRO_NOTE_VERDICT_CONSECUTIVE_WRONG", "2"))
+NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE = int(
+    os.getenv("MAISTRO_NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE", "2")
+)
 
 # The browser audio source now streams much smaller chunks than
 # before (256-512 samples / ~5-10ms per AudioWorklet frame, down from

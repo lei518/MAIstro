@@ -42,8 +42,10 @@ const MEASURE_HIGHLIGHT_PADDING_PX = 6;
 // report.
 const VERDICT_ATTR = 'verdict';
 
-// Shape glyphs (× for a wrong note, a triangle for out-of-tune --
-// pointing up for sharp/high, down for flat/low via a CSS transform
+// Shape glyphs (× for a wrong note, a triangle for out-of-tune, a hollow
+// ring for a missed note -- the ring is painted after the session only and
+// shown in every color-vision mode, see makeRingShape. The triangle points
+// up for sharp/high, down for flat/low via a CSS transform
 // on the SAME polygon, so there is still only one shape element per
 // direction, not two) — colorblind-safe mode's primary distinguishing
 // signal for this pair, not a nice-to-have: a CVD simulation check
@@ -51,7 +53,7 @@ const VERDICT_ATTR = 'verdict';
 // ~13-17° apart in hue in the colorblind-safe palette, and measured
 // as low as ΔE 8-13 in CIELAB under full deuteranopia — below the
 // ~15 margin the info/accent pair cleared comfortably. See the
-// visibility rule in index.css: these render only under
+// visibility rule in index.css: the × and triangle render only under
 // [data-color-vision="colorblind-safe"], driven by the SAME
 // data-verdict attribute (set unconditionally regardless of mode, so
 // there's no mode-check anywhere on the verdict-painting hot path --
@@ -1183,6 +1185,24 @@ export default function ScoreViewer() {
       return polygon;
     }
 
+    // Hollow ring for a MISSED note (nothing heard while it was due) --
+    // painted only after the session ends. Unlike the × and triangle it is
+    // shown in every color-vision mode (see index.css): its grey ink is close
+    // to the 'uncertain' grey, so the shape has to carry the difference.
+    function makeRingShape() {
+      const circle = document.createElementNS(
+        'http://www.w3.org/2000/svg',
+        'circle',
+      );
+
+      circle.setAttribute('class', 'glyph-ring');
+      circle.setAttribute('r', '3.75');
+      circle.setAttribute('stroke-width', '1.75');
+      circle.setAttribute('fill', 'none');
+
+      return circle;
+    }
+
     Object.entries(noteIndexElementMap).forEach(
       ([noteIndex, elements]) => {
         const rect = boundingRectFromElements(elements);
@@ -1209,6 +1229,7 @@ export default function ScoreViewer() {
         glyph.setAttribute('class', GLYPH_CLASS);
         glyph.appendChild(makeCrossShape());
         glyph.appendChild(makeTriangleShape());
+        glyph.appendChild(makeRingShape());
 
         glyph.setAttribute(
           'transform',
@@ -2260,9 +2281,10 @@ export default function ScoreViewer() {
           </svg>
         )}
 
-        {/* Colorblind-safe shape glyphs (× for wrong, a triangle for
-            out-of-tune -- pointing up for sharp/high, down for
-            flat/low) — see buildNoteGlyphOverlay. Content is managed
+        {/* Shape glyphs (× for wrong, a triangle for out-of-tune --
+            pointing up for sharp/high, down for flat/low -- in
+            colorblind-safe mode; a hollow ring for missed, in every
+            mode) — see buildNoteGlyphOverlay. Content is managed
             entirely imperatively (never React-rendered), same as
             noteIndexElementMapRef; this element only exists as a
             container. Rendering, shape and direction are all gated

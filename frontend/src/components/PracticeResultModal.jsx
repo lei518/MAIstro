@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { getPracticeCoach } from '../api/client.js';
 import { useMaistroStore } from '../store.js';
 import { pct } from '../utils/pitchDisplay.js';
+import { CrossGlyph, MissedGlyph } from './PitchGlyphs.jsx';
 
 const RECOMMENDED_LIMIT = 5;
 
@@ -164,7 +165,6 @@ export default function PracticeResultModal({
   totalMeasures,
   onClose,
   onStartTargetedPractice,
-  isRangeSession = false,
   endedEarly = false,
   wasPaused = false,
 }) {
@@ -343,10 +343,9 @@ export default function PracticeResultModal({
   const unheardNotes =
     (stats.notes_missed ?? 0) + (stats.notes_uncertain ?? 0);
 
-  // Never for a measure-range session: its stats count every note
-  // outside the range as missed, so the share says nothing about the mic.
+  // A measure-range session is scored only on its own measures (backend
+  // db.target_measures), so the share is meaningful for it too.
   const mostlyUnheard =
-    !isRangeSession &&
     stats.notes_total > 0 &&
     unheardNotes / stats.notes_total > MOSTLY_UNHEARD_SHARE;
 
@@ -438,11 +437,20 @@ export default function PracticeResultModal({
                   </p>
                 )}
 
-                <p className="mt-1 text-xs text-slate-400">
-                  {stats.mistakes_count ?? 0} mistakes
-                  {stats.timing_drift_ms != null
-                    ? ` · ${Math.round(stats.timing_drift_ms)}ms drift`
-                    : ''}
+                {/* Wrong and missed are separate problems (pitch vs. timing) with
+                    separate marks on the score -- the glyphs here are the same
+                    shapes, so this line doubles as the key to those marks: red ×
+                    = wrong note, grey hollow ring = missed note. Both already
+                    count against Overall Accuracy above. */}
+                <p className="mt-1 flex flex-wrap items-center gap-x-1 text-xs text-slate-400">
+                  <CrossGlyph className="h-3 w-3 text-rose-300" />
+                  <span>{stats.mistakes_count ?? 0} wrong</span>
+                  <span aria-hidden="true">·</span>
+                  <MissedGlyph className="h-3 w-3 text-slate-300" />
+                  <span>{stats.notes_missed ?? 0} missed</span>
+                  {stats.timing_drift_ms != null && (
+                    <span>· {Math.round(stats.timing_drift_ms)}ms drift</span>
+                  )}
                 </p>
 
                 {/*
@@ -494,7 +502,8 @@ export default function PracticeResultModal({
                           key={String(item.measure)}
                           className="rounded-full border border-rose-400/20 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-200"
                         >
-                          Measure {item.measure} · {item.mistakes}
+                          Measure {item.measure} · {item.mistakes} wrong
+                          {item.missed > 0 && ` · ${item.missed} missed`}
                         </li>
                       ))}
                   </ul>

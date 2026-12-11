@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 
 from . import coach, settings
 from .audio import AudioStreamer
-from .db import Database, decode_notes_json
+from .db import Database, decode_notes_json, wrong_note_indices
 from .model import (
     AudiverisOMR,
     MusicXMLAnalyzer,
@@ -649,6 +649,15 @@ def start_session(
         "transposition_semitones": INSTRUMENT_TRANSPOSE_SEMITONES[
             instrument
         ],
+        # The per-note verdict rule's thresholds (settings.py), so the live score marking
+        # in the frontend uses exactly the numbers the practice result is scored with.
+        "verdict_thresholds": {
+            "pitch_tolerance_cents": settings.PITCH_TOLERANCE_CENTS,
+            "pitch_wrong_note_cents": settings.PITCH_WRONG_NOTE_CENTS,
+            "note_verdict_confidence_min": settings.NOTE_VERDICT_CONFIDENCE_MIN,
+            "note_verdict_consecutive_wrong": settings.NOTE_VERDICT_CONSECUTIVE_WRONG,
+            "note_verdict_consecutive_out_of_tune": settings.NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE,
+        },
     }
 
     # --------------------------------------------------------
@@ -739,40 +748,29 @@ def get_stats(
         )
 
     # --------------------------------------------------------
-    # Targeted Practice: a "measures" scope means this session
-    # played the full piece but should only be judged on those
-    # discrete measures. A "range" scope needs no filter here —
-    # the WS loop already only ever recorded frames within that
-    # range, so the raw session data is naturally already scoped.
+    # Targeted Practice: both scopes are judged only on their own
+    # measures (db.target_measures). A "measures" session plays
+    # connecting notes it is not judged on; a "range" session never
+    # reaches the notes outside its range, which unfiltered would
+    # all count (and be marked on the score) as missed.
     # --------------------------------------------------------
 
-    target_scope = db.get_target_scope(session)
-    note_index_filter = None
+    # Same scoping as finish_session and Practice History.
+    wanted_measures = db.target_measures(session)
 
-    if target_scope and target_scope.get("mode") == "measures":
-        sheet = db.get_sheet(session["sheet_id"])
+    stats = db.compute_scoped_session_stats(session_id)
 
-        note_index_filter = db.note_indices_for_measures(
-            sheet,
-            target_scope.get("measures") or [],
-        )
-
-    stats = db.compute_session_stats(
-        session_id,
-        note_index_filter,
-    )
-
+    # Only notes counted (and shown) as wrong -- see db.get_recent_mistakes.
     stats["recent_mistakes"] = (
-        db.get_recent_mistakes(session_id)
+        db.get_recent_mistakes(
+            session_id,
+            note_indices=wrong_note_indices(stats),
+        )
     )
 
     difficult = db.difficult_measures(session_id)
 
-    if target_scope and target_scope.get("mode") == "measures":
-        wanted_measures = {
-            int(m) for m in target_scope.get("measures") or []
-        }
-
+    if wanted_measures is not None:
         difficult = [
             item
             for item in difficult

@@ -7,7 +7,10 @@
 // two different shapes for the same verdict. Check and question-mark
 // have no score-overlay equivalent (a correct note gets no mark at
 // all, and "not heard" is a note-ink treatment, not an overlay glyph)
-// so those two are new, kept in the same minimal stroke style.
+// so those two are new, kept in the same minimal stroke style. The
+// hollow ring (MissedGlyph) is the score's own missed-note glyph, also
+// with ScoreViewer.jsx's exact coordinates; the Practice Result uses it
+// (with CrossGlyph) to explain the marks left on the score.
 //
 // Every glyph is inline SVG (never emoji, which renders inconsistently
 // across platforms and can't inherit currentColor), sized via the
@@ -59,6 +62,19 @@ export function TriangleDownGlyph({ className }) {
         points="0,-4.5 4.5,4.5 -4.5,4.5"
         fill="currentColor"
         transform="scale(1,-1)"
+      />
+    </GlyphSvg>
+  );
+}
+
+export function MissedGlyph({ className }) {
+  return (
+    <GlyphSvg label="missed note" className={className}>
+      <circle
+        r="3.75"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        fill="none"
       />
     </GlyphSvg>
   );

@@ -194,6 +194,16 @@ Health check:
 curl http://localhost:8000/health
 ```
 
+### Running the tests
+
+The backend tests (practice-result scoring) need only Python and pytest, not the full
+backend requirements. From the repository root:
+
+```bash
+pip install -r backend/requirements-dev.txt
+python -m pytest backend/tests
+```
+
 ---
 
 ## Usage

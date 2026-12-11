@@ -7,7 +7,15 @@ from bisect import bisect_left, bisect_right
 from pathlib import Path
 from typing import Any, Optional
 
-from .settings import DB_PATH, PITCH_CONFIDENCE_MIN, PITCH_TOLERANCE_CENTS, PITCH_WRONG_NOTE_CENTS
+from .settings import (
+    DB_PATH,
+    NOTE_VERDICT_CONFIDENCE_MIN,
+    NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE,
+    NOTE_VERDICT_CONSECUTIVE_WRONG,
+    PITCH_CONFIDENCE_MIN,
+    PITCH_TOLERANCE_CENTS,
+    PITCH_WRONG_NOTE_CENTS,
+)
 from .utils import utc_now_iso
 
 # ---- Practice-result scoring --------------------------------------------------------------
@@ -15,16 +23,52 @@ from .utils import utc_now_iso
 # "mistake" makes the result screen report hundreds of mistakes for a handful of wrong notes,
 # an accuracy that is really "% of readings in tune", and a measure ranking driven by note
 # changes and long notes. In "note" mode (default) each NOTE gets one verdict instead:
-#   * only confident readings count (MAISTRO_STATS_MIN_CONFIDENCE, default 0.6);
-#   * a note needs at least MAISTRO_STATS_MIN_FRAMES such readings to be judged (default 4);
-#   * it is WRONG if at least MAISTRO_STATS_WRONG_SHARE of them are outside the pitch
-#     tolerance (default 0.5, i.e. the note was mostly off pitch, not just one stray reading).
+#   * it is WRONG if it meets the same wrong-note rule the live score marking uses (a run of
+#     NOTE_VERDICT_CONSECUTIVE_WRONG confident wrong_note readings -- see
+#     replay_note_verdict and settings.py), so a note painted red always counts as a mistake;
+#   * otherwise it needs at least MAISTRO_STATS_MIN_FRAMES readings at or above
+#     MAISTRO_STATS_MIN_CONFIDENCE (defaults 4 and 0.6) to be judged correct.
 # Accuracy = correct notes / judged notes; mistakes = wrong notes; the measure ranking counts
 # wrong notes per measure. Set MAISTRO_STATS_MODE=frame for the old per-reading numbers.
 STATS_MODE = os.getenv("MAISTRO_STATS_MODE", "note").strip().lower()
 STATS_MIN_CONFIDENCE = float(os.getenv("MAISTRO_STATS_MIN_CONFIDENCE", "0.6"))
 STATS_MIN_FRAMES = int(os.getenv("MAISTRO_STATS_MIN_FRAMES", "4"))
-STATS_WRONG_SHARE = float(os.getenv("MAISTRO_STATS_WRONG_SHARE", "0.5"))
+
+# Verdict tiers, worst wins (same order as Controls.jsx's verdictTier).
+_VERDICT_TIER = {"wrong": 3, "out_of_tune_high": 2, "out_of_tune_low": 2}
+
+
+def replay_note_verdict(signed_cents: list[float]) -> Optional[str]:
+    """The live per-note marking rule (Controls.jsx recordNoteVerdictFrame), replayed over
+    ONE note's frames in arrival order. Pass only frames with confidence >=
+    NOTE_VERDICT_CONFIDENCE_MIN. Returns 'wrong', 'out_of_tune_high', 'out_of_tune_low'
+    or None (never marked). Sticky like the live mark: the worst tier reached wins, and
+    within the amber tier the first direction decided is kept."""
+    out_of_tune = wrong_note = 0
+    verdict: Optional[str] = None
+
+    for cents in signed_cents:
+        magnitude = abs(cents)
+
+        if magnitude <= PITCH_TOLERANCE_CENTS:
+            out_of_tune = wrong_note = 0
+            continue
+
+        out_of_tune += 1
+        if magnitude > PITCH_WRONG_NOTE_CENTS:
+            wrong_note += 1
+
+        if wrong_note >= NOTE_VERDICT_CONSECUTIVE_WRONG:
+            candidate = "wrong"
+        elif out_of_tune >= NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE:
+            candidate = "out_of_tune_high" if cents > 0 else "out_of_tune_low"
+        else:
+            continue
+
+        if _VERDICT_TIER[candidate] > _VERDICT_TIER.get(verdict, 0):
+            verdict = candidate
+
+    return verdict
 
 # Mirrors main.py's hardware timing tolerance (same env var names, same defaults), so a note
 # is only ever called "missed" once nothing was heard for its whole duration PLUS the same
@@ -59,7 +103,20 @@ MISSED_EARLY_SECONDS = float(os.getenv("MAISTRO_TIMING_EARLY_SECONDS", "0.35"))
 #         STATS_MIN_CONFIDENCE is now excluded from the accuracy ratio entirely (neither
 #         numerator nor denominator) instead of counted as correct. See uncertain_notes and
 #         compute_session_stats.
-CURRENT_STATS_VERSION = 2
+#   v3 -- a note is WRONG when it meets the live score marking's rule (a run of
+#         NOTE_VERDICT_CONSECUTIVE_WRONG readings at >= NOTE_VERDICT_CONFIDENCE_MIN beyond
+#         PITCH_WRONG_NOTE_CENTS -- see replay_note_verdict), replacing the old majority
+#         rule (>= STATS_WRONG_SHARE of its readings off), so every note painted red counts
+#         as a mistake. Such a note is wrong even with fewer than STATS_MIN_FRAMES readings,
+#         and a note that is wrong is no longer also counted uncertain. A note that is both
+#         wrong (painted red) and missed (nothing in its own time window) now counts as
+#         wrong, not missed. See note_verdicts.
+#   v4 -- Targeted Practice sessions are scored only over their selected measures
+#         everywhere, including Practice History: "range" sessions too (they used to be
+#         scored over the whole piece, so every note outside the range counted as missed),
+#         and finish_session / get_practice_history now apply the same scoping as GET /stats
+#         (see target_note_filter / compute_scoped_session_stats).
+CURRENT_STATS_VERSION = 4
 
 
 class Database:
@@ -642,6 +699,93 @@ class Database:
         except json.JSONDecodeError:
             return None
 
+    def target_measures(
+        self,
+        session: dict[str, Any],
+    ) -> Optional[set[int]]:
+        """The measures a Targeted Practice session is judged on, or None for a full-piece
+        session. "measures" mode: the picked measures. "range" mode: every measure from
+        start to end (the union of its segments). Both modes are scored only on these, so
+        nothing outside them counts as missed or is marked on the score."""
+        scope = self.get_target_scope(session)
+
+        if not scope:
+            return None
+
+        if scope.get("mode") == "measures":
+            return {int(m) for m in scope.get("measures") or []}
+
+        if scope.get("mode") == "range":
+            segments = scope.get("segments") or [
+                {"start_measure": scope.get("start_measure"), "end_measure": scope.get("end_measure")}
+            ]
+            measures: set[int] = set()
+
+            for segment in segments:
+                start, end = segment.get("start_measure"), segment.get("end_measure")
+                if start is not None and end is not None:
+                    measures.update(range(int(start), int(end) + 1))
+
+            return measures
+
+        return None
+
+    def target_note_filter(
+        self,
+        session: Optional[dict[str, Any]],
+    ) -> Optional[set[int]]:
+        """compute_session_stats' note_index_filter for a session: the notes in its
+        target_measures, or None (whole piece) for a full-piece session."""
+        if not session:
+            return None
+
+        measures = self.target_measures(session)
+
+        if measures is None:
+            return None
+
+        return self.note_indices_for_measures(
+            self.get_sheet(session["sheet_id"]),
+            sorted(measures),
+        )
+
+    def compute_scoped_session_stats(
+        self,
+        session_id: str,
+    ) -> dict[str, Any]:
+        """compute_session_stats scoped to the session's Targeted Practice measures -- the
+        ONE scoping GET /stats, the coach/MCP, finish_session (the stored figures) and
+        get_practice_history all use, so a session shows the same accuracy, wrong count and
+        missed count everywhere."""
+        return self.compute_session_stats(
+            session_id,
+            self.target_note_filter(self.get_session(session_id)),
+        )
+
+    def earlier_finished_sessions(
+        self,
+        sheet_id: str,
+        session_id: str,
+        started_at: str,
+    ) -> list[dict[str, Any]]:
+        """Finished sessions of the same sheet that started before started_at, newest first
+        (lightweight: no stats are computed, unlike get_practice_history)."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM sessions
+                WHERE sheet_id=?
+                  AND session_id != ?
+                  AND ended_at IS NOT NULL
+                  AND started_at < ?
+                ORDER BY started_at DESC
+                """,
+                (sheet_id, session_id, started_at),
+            ).fetchall()
+
+        return [dict(row) for row in rows]
+
     def get_session(
         self,
         session_id: str,
@@ -717,9 +861,11 @@ class Database:
 
         for row in rows:
             entry = dict(row)
-            live = self.compute_session_stats(entry["session_id"])
+            # Scoped exactly like GET /stats (Targeted Practice: its measures only).
+            live = self.compute_scoped_session_stats(entry["session_id"])
             entry["pitch_accuracy"] = live["pitch_accuracy"]
             entry["mistakes_count"] = live["mistakes_count"]
+            entry["notes_missed"] = live["notes_missed"]
             entry["notes_uncertain"] = live["notes_uncertain"]
             history.append(entry)
 
@@ -819,7 +965,8 @@ class Database:
         self,
         session_id: str,
     ) -> dict[str, Any]:
-        stats = self.compute_session_stats(session_id)
+        # Scoped like GET /stats, so the stored figures match the result screen.
+        stats = self.compute_scoped_session_stats(session_id)
 
         ended_at = utc_now_iso()
 
@@ -1045,15 +1192,17 @@ class Database:
     # NOTE-LEVEL RESULTS
     # ============================================================
 
-    def note_results(
+    def _note_frame_evidence(
         self,
         session_id: str,
         note_index_filter: Optional[set[int]] = None,
     ) -> dict[int, dict[str, Any]]:
-        """One verdict per note, from the pitch frames stored for the session (see the
-        STATS_* settings at the top of this file). Notes with too few confident readings
-        (skipped, or too quiet to trust) are simply not judged."""
-
+        """Per note index (by the STORED pitch_data.note_index -- the same index the
+        pitch_update carried to the frontend for that frame, see main.py's
+        _build_pitch_messages): the |cents| of its readings at >= STATS_MIN_CONFIDENCE, and
+        the live marking verdict replayed over its readings at >= NOTE_VERDICT_CONFIDENCE_MIN
+        in arrival order (pitch_data.id, the order the frontend received them). One query,
+        shared by note_results and insufficient_frame_notes so the two cannot drift."""
         if note_index_filter is not None and len(note_index_filter) == 0:
             return {}
 
@@ -1068,42 +1217,78 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT note_index, cent_diff
+                SELECT note_index, cent_diff, confidence
                 FROM pitch_data
                 WHERE session_id=?
                   AND note_index IS NOT NULL
                   AND cent_diff IS NOT NULL
                   AND confidence >= ?
                   {filter_clause}
+                ORDER BY id
                 """,
-                (session_id, STATS_MIN_CONFIDENCE, *filter_params),
+                (
+                    session_id,
+                    min(STATS_MIN_CONFIDENCE, NOTE_VERDICT_CONFIDENCE_MIN),
+                    *filter_params,
+                ),
             ).fetchall()
 
-        per_note: dict[int, list[float]] = {}
+        stats_cents: dict[int, list[float]] = {}
+        verdict_cents: dict[int, list[float]] = {}
 
         for row in rows:
-            per_note.setdefault(int(row["note_index"]), []).append(
-                abs(float(row["cent_diff"]))
-            )
+            index = int(row["note_index"])
+            cents = float(row["cent_diff"])
+            confidence = float(row["confidence"])
+
+            if confidence >= STATS_MIN_CONFIDENCE:
+                stats_cents.setdefault(index, []).append(abs(cents))
+            if confidence >= NOTE_VERDICT_CONFIDENCE_MIN:
+                verdict_cents.setdefault(index, []).append(cents)
+
+        return {
+            index: {
+                "cents": stats_cents.get(index, []),
+                "verdict": replay_note_verdict(verdict_cents.get(index, [])),
+            }
+            for index in set(stats_cents) | set(verdict_cents)
+        }
+
+    def note_results(
+        self,
+        session_id: str,
+        note_index_filter: Optional[set[int]] = None,
+        evidence: Optional[dict[int, dict[str, Any]]] = None,
+    ) -> dict[int, dict[str, Any]]:
+        """One verdict per note, from the pitch frames stored for the session (see the
+        STATS_* settings at the top of this file). A note is "wrong" exactly when the live
+        score marking would have painted it red (replay_note_verdict), however few readings
+        it had. Otherwise it is judged only with at least STATS_MIN_FRAMES confident
+        readings; notes with fewer (skipped, or too quiet to trust) are simply not judged.
+        "verdict" is 'wrong', 'out_of_tune_high', 'out_of_tune_low' or 'correct'.
+        evidence: an already-fetched _note_frame_evidence result, to skip the query."""
+        if evidence is None:
+            evidence = self._note_frame_evidence(session_id, note_index_filter)
 
         results: dict[int, dict[str, Any]] = {}
 
-        for index, cents in per_note.items():
-            if len(cents) < STATS_MIN_FRAMES:
+        for index, note_evidence in evidence.items():
+            cents = note_evidence["cents"]
+            live_verdict = note_evidence["verdict"]
+            wrong = live_verdict == "wrong"
+
+            if len(cents) < STATS_MIN_FRAMES and not wrong:
                 continue
 
             # A note-level "mistake" means a genuinely WRONG note (see PITCH_WRONG_NOTE_CENTS),
             # not merely out of tune -- that softer case is surfaced separately (amber on the
             # score) but does not count against accuracy or drive the targeted-practice list.
-            wrong_frames = sum(
-                1 for c in cents if c > PITCH_WRONG_NOTE_CENTS
-            )
-
             results[index] = {
                 "frames": len(cents),
-                "wrong_frames": wrong_frames,
-                "wrong": wrong_frames / len(cents) >= STATS_WRONG_SHARE,
-                "avg_abs_cents": sum(cents) / len(cents),
+                "wrong_frames": sum(1 for c in cents if c > PITCH_WRONG_NOTE_CENTS),
+                "wrong": wrong,
+                "verdict": live_verdict or "correct",
+                "avg_abs_cents": sum(cents) / len(cents) if cents else 0.0,
             }
 
         return results
@@ -1112,6 +1297,7 @@ class Database:
         self,
         session_id: str,
         note_index_filter: Optional[set[int]] = None,
+        evidence: Optional[dict[int, dict[str, Any]]] = None,
     ) -> set[int]:
         """Item 4 of the feedback-states follow-up: instrumentation only, does NOT affect
         pitch_accuracy. Note indices with SOME confident (>=STATS_MIN_CONFIDENCE) readings
@@ -1126,44 +1312,91 @@ class Database:
         enough to also need excluding is a decision from real session data, not from this
         reasoning alone.
 
-        Shares note_results' exact query (same confidence filter) rather than a parallel
-        one that could drift from it -- this counts the SAME per-note frame lists
-        note_results itself discards via its own "continue" when there aren't enough."""
-        if note_index_filter is not None and len(note_index_filter) == 0:
-            return set()
-
-        filter_clause = ""
-        filter_params: tuple[Any, ...] = ()
-
-        if note_index_filter is not None:
-            placeholders = ",".join("?" for _ in note_index_filter)
-            filter_clause = f" AND note_index IN ({placeholders})"
-            filter_params = tuple(note_index_filter)
-
-        with self.connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT note_index, cent_diff
-                FROM pitch_data
-                WHERE session_id=?
-                  AND note_index IS NOT NULL
-                  AND cent_diff IS NOT NULL
-                  AND confidence >= ?
-                  {filter_clause}
-                """,
-                (session_id, STATS_MIN_CONFIDENCE, *filter_params),
-            ).fetchall()
-
-        per_note: dict[int, int] = {}
-
-        for row in rows:
-            index = int(row["note_index"])
-            per_note[index] = per_note.get(index, 0) + 1
+        Shares note_results' exact evidence (_note_frame_evidence) rather than a parallel
+        query that could drift from it -- this counts the SAME per-note frame lists
+        note_results itself discards via its own "continue" when there aren't enough. A note
+        that met the wrong-note rule is judged (wrong) by note_results however few readings
+        it has, so it is never insufficient."""
+        if evidence is None:
+            evidence = self._note_frame_evidence(session_id, note_index_filter)
 
         return {
             index
-            for index, count in per_note.items()
-            if 0 < count < STATS_MIN_FRAMES
+            for index, note_evidence in evidence.items()
+            if 0 < len(note_evidence["cents"]) < STATS_MIN_FRAMES
+            and note_evidence["verdict"] != "wrong"
+        }
+
+    def note_verdicts(
+        self,
+        session_id: str,
+        sheet: Optional[dict[str, Any]] = None,
+        tempo: Optional[int] = None,
+        note_index_filter: Optional[set[int]] = None,
+    ) -> dict[str, Any]:
+        """The final per-note verdict for every note in scope -- the single source of truth
+        for "wrong" that the accuracy figure, mistakes_count, difficult_measures, the coach
+        text and the score repaint after a session (StatsResponse.note_verdicts) all use.
+
+        Returns {"verdicts": {note_index: verdict}, "note_results": ..., "missed": set,
+        "uncertain": set, "insufficient": set}, where verdict is one of 'missed',
+        'uncertain', 'wrong', 'out_of_tune_high', 'out_of_tune_low', 'correct'. Each note
+        gets exactly one; precedence (see compute_session_stats' PRECEDENCE GUARD):
+        wrong > missed > uncertain > out of tune > correct. A note with too few readings
+        to judge (insufficient) is 'correct', as it counts in the accuracy ratio."""
+        session = None
+
+        if sheet is None or tempo is None:
+            session = self.get_session(session_id)
+            if session is None:
+                return {"verdicts": {}, "note_results": {}, "missed": set(),
+                        "uncertain": set(), "insufficient": set()}
+            if sheet is None:
+                sheet = self.get_sheet(session["sheet_id"])
+            if tempo is None:
+                tempo = session["tempo"]
+
+        evidence = self._note_frame_evidence(session_id, note_index_filter)
+        results = self.note_results(session_id, note_index_filter, evidence)
+        insufficient_raw = self.insufficient_frame_notes(session_id, note_index_filter, evidence)
+
+        if sheet is None:
+            # No sheet to define windows or scope: only the frame evidence is available.
+            return {
+                "verdicts": {i: r["verdict"] for i, r in results.items()},
+                "note_results": results,
+                "missed": set(),
+                "uncertain": set(),
+                "insufficient": insufficient_raw,
+            }
+
+        scope = self.notes_in_scope(sheet, note_index_filter)
+        wrong = {i for i, r in results.items() if r["wrong"]} & scope
+        missed = self.missed_notes(session_id, sheet, tempo, note_index_filter) - wrong
+        uncertain = self.uncertain_notes(session_id, sheet, tempo, note_index_filter) - wrong - missed
+        insufficient = insufficient_raw - wrong - missed
+
+        verdicts: dict[int, str] = {}
+
+        for index in scope:
+            if index in wrong:
+                verdicts[index] = "wrong"
+            elif index in missed:
+                verdicts[index] = "missed"
+            elif index in uncertain:
+                verdicts[index] = "uncertain"
+            else:
+                # Amber is not a mistake, so it does not need STATS_MIN_FRAMES readings:
+                # report it whenever the live rule would have painted it.
+                live = (evidence.get(index) or {}).get("verdict")
+                verdicts[index] = live if live in ("out_of_tune_high", "out_of_tune_low") else "correct"
+
+        return {
+            "verdicts": verdicts,
+            "note_results": results,
+            "missed": missed,
+            "uncertain": uncertain,
+            "insufficient": insufficient,
         }
 
     # ============================================================
@@ -1249,16 +1482,19 @@ class Database:
         pitch_accuracy_lower_bound: Optional[float] = None
         pitch_accuracy_upper_bound: Optional[float] = None
 
+        note_verdicts: Optional[dict[int, str]] = None
+
         if STATS_MODE != "frame" and sheet is not None:
-            note_results = self.note_results(
+            # One verdict per note, decided once in note_verdicts and reused for every
+            # figure below (and returned, so the frontend repaints the score from it).
+            verdict_info = self.note_verdicts(
                 session_id,
+                sheet,
+                session["tempo"],
                 note_index_filter,
             )
-
-            scope = self.notes_in_scope(sheet, note_index_filter)
-            missed = self.missed_notes(session_id, sheet, session["tempo"], note_index_filter)
-            uncertain_raw = self.uncertain_notes(session_id, sheet, session["tempo"], note_index_filter)
-            insufficient_raw = self.insufficient_frame_notes(session_id, note_index_filter)
+            note_results = verdict_info["note_results"]
+            note_verdicts = verdict_info["verdicts"]
 
             # PRECEDENCE GUARD, found against a real session (tempo=93, heavily
             # misaligned), not hypothesized: missed_notes/uncertain_notes attribute a frame
@@ -1274,28 +1510,41 @@ class Database:
             # IMPOSSIBLE negative notes_correct once uncertain was also subtracted. This is a
             # pre-existing attribution-mechanism mismatch between two already-divergent
             # functions, not something introduced today -- flagged as its own finding, not
-            # quietly patched over. The guard below prevents the impossible output: missed
-            # (the stronger, attribution-independent signal -- literally nothing in the
-            # window, from any source) wins any overlap, so the SAME index is never counted
-            # in more than one of missed/wrong/uncertain/insufficient.
-            uncertain = uncertain_raw - missed
-            insufficient = insufficient_raw - missed
+            # quietly patched over. The guard prevents the impossible output by giving every
+            # index exactly ONE bucket, so the SAME index is never counted in more than one
+            # of wrong/missed/uncertain/insufficient and notes_correct can never go negative.
+            #
+            # Order (applied inside note_verdicts): wrong > missed > uncertain > out of tune
+            # > correct. WRONG wins over missed: a note with a confident wrong-note run under
+            # its stored index was painted red during play (replay_note_verdict), and a mark
+            # the musician saw must stay a counted mistake, not turn into "skipped" after the
+            # session. (This was missed > wrong before the missed mark existed; it changed so
+            # a red note can never be repainted grey.) Missed still wins over uncertain, and
+            # a wrong note is never also uncertain (all readings in its time window below
+            # STATS_MIN_CONFIDENCE), so it is never subtracted from scored_total AND counted
+            # in wrong_notes at once.
+            missed = verdict_info["missed"]
+            uncertain = verdict_info["uncertain"]
+            insufficient = verdict_info["insufficient"]
 
-            notes_total = len(scope)
+            notes_total = len(note_verdicts)
             notes_missed = len(missed)
             notes_uncertain = len(uncertain)
             notes_insufficient_frames = len(insufficient)
             notes_attempted = notes_total - notes_missed
+
+            # Exactly the notes left red on the score once the frontend repaints from
+            # note_verdicts. Also the mistake count in the fallback below: the raw mistakes
+            # table logs every wrong reading at >= PITCH_CONFIDENCE_MIN, including notes that
+            # were never painted red, so it must not be reported as the number of mistakes.
+            wrong_notes = sum(1 for v in note_verdicts.values() if v == "wrong")
+            mistakes_count = wrong_notes
 
             # If no note had enough confident readings to judge (very quiet playing, or a
             # register the detector is unsure about), keep the per-reading numbers computed
             # above rather than reporting a misleading 0 %. Same fallback if the sheet had
             # no notes at all to begin with.
             if note_results or notes_missed:
-                wrong_notes = sum(
-                    1 for index, r in note_results.items()
-                    if r["wrong"] and index not in missed
-                )
 
                 # Uncertain notes (see uncertain_notes: attempted, but every reading too
                 # unconfident to trust) are EXCLUDED from the accuracy ratio entirely --
@@ -1316,7 +1565,6 @@ class Database:
                 pitch_accuracy = (
                     notes_correct / scored_total if scored_total else 0.0
                 )
-                mistakes_count = wrong_notes
 
                 # Excluding uncertain notes removes the bias of counting them correct, but
                 # introduces a different one: low confidence often comes from unstable,
@@ -1355,6 +1603,10 @@ class Database:
             "notes_attempted": int(notes_attempted),
             "notes_uncertain": int(notes_uncertain),
             "notes_insufficient_frames": int(notes_insufficient_frames),
+            # {note_index: 'wrong' | 'out_of_tune_high' | 'out_of_tune_low' | 'correct' |
+            # 'missed' | 'uncertain'} for every note in scope; None in frame mode. The
+            # frontend repaints the score from this when a session finishes.
+            "note_verdicts": note_verdicts,
             "notes_correct": (
                 int(notes_correct) if notes_correct is not None else None
             ),
@@ -1388,11 +1640,26 @@ class Database:
         self,
         session_id: str,
         limit: int = 25,
+        note_indices: Optional[set[int]] = None,
     ) -> list[dict[str, Any]]:
+        """Newest logged mistake readings. The mistakes table logs every wrong reading at
+        >= PITCH_CONFIDENCE_MIN, so pass note_indices (the notes whose verdict is 'wrong',
+        see wrong_note_indices) to list only notes that were counted, and shown, as wrong."""
+
+        if note_indices is not None and len(note_indices) == 0:
+            return []
+
+        filter_clause = ""
+        filter_params: tuple[Any, ...] = ()
+
+        if note_indices is not None:
+            placeholders = ",".join("?" for _ in note_indices)
+            filter_clause = f" AND note_index IN ({placeholders})"
+            filter_params = tuple(note_indices)
 
         with self.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     note_index,
                     expected_freq,
@@ -1402,11 +1669,13 @@ class Database:
                     timestamp
                 FROM mistakes
                 WHERE session_id=?
+                  {filter_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
                 (
                     session_id,
+                    *filter_params,
                     limit,
                 ),
             ).fetchall()
@@ -1473,9 +1742,25 @@ class Database:
         if STATS_MODE != "frame":
             by_measure: dict[Any, dict[str, Any]] = {}
 
-            for index, result in self.note_results(session_id).items():
-                if not result["wrong"]:
+            # Same verdicts as compute_session_stats (wrong wins over missed), so the
+            # mistakes listed per measure add up to the notes counted (and shown) as wrong.
+            # The list (and its order) is still the measures with wrong notes, ranked by
+            # wrong notes; "missed" only adds how many notes in that measure were skipped.
+            verdict_info = self.note_verdicts(session_id, sheet, session["tempo"])
+            note_results = verdict_info["note_results"]
+
+            missed_by_measure: dict[Any, int] = {}
+
+            for index in verdict_info["missed"]:
+                measure = note_to_measure.get(index, None)
+                key = measure if measure is not None else "unknown"
+                missed_by_measure[key] = missed_by_measure.get(key, 0) + 1
+
+            for index, verdict in sorted(verdict_info["verdicts"].items()):
+                if verdict != "wrong":
                     continue
+
+                result = note_results[index]
 
                 measure = note_to_measure.get(index, None)
                 key = measure if measure is not None else "unknown"
@@ -1485,6 +1770,7 @@ class Database:
                     {
                         "measure": key,
                         "mistakes": 0,
+                        "missed": missed_by_measure.get(key, 0),
                         "avg_abs_cents": 0.0,
                         "notes": [],
                     },
@@ -1578,3 +1864,14 @@ def decode_notes_json(
         )
     except json.JSONDecodeError:
         return []
+
+
+def wrong_note_indices(stats: dict[str, Any]) -> Optional[set[int]]:
+    """Note indices counted (and shown) as wrong in compute_session_stats' result, for
+    get_recent_mistakes(note_indices=...). None in frame mode (no per-note verdicts)."""
+    verdicts = stats.get("note_verdicts")
+
+    if verdicts is None:
+        return None
+
+    return {int(index) for index, verdict in verdicts.items() if verdict == "wrong"}

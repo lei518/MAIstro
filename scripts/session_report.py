@@ -1,21 +1,37 @@
 """
 MAIstro session report: what the backend heard versus what it expected in the LAST practice session.
 
-Run on the Pi, inside ~/maistro (no rebuild needed):
+Run on the Pi, inside ~/maistro:
     docker compose exec -T backend python - < session_report.py
+Or locally, from the repository root:
+    python scripts/session_report.py
 """
 import glob
 import math
 import os
 import sqlite3
 import statistics
+import sys
 from collections import Counter
+
+# Make the backend package importable (thresholds come from backend/settings.py): the
+# repository root when run as a file, /app (the container's WORKDIR) when piped in.
+_root = (
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if "__file__" in globals()
+    else os.getcwd()
+)
+for _candidate in (_root, "/app"):
+    if os.path.isdir(os.path.join(_candidate, "backend")) and _candidate not in sys.path:
+        sys.path.insert(0, _candidate)
+
+from backend import settings  # noqa: E402
 
 NOTES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 BUCKET = 0.5      # seconds per table row
 MAX_ROWS = 45
-RED_CONF = 0.7    # the frontend only paints a note red at or above this confidence
-TOL = 50.0
+RED_CONF = settings.NOTE_VERDICT_CONFIDENCE_MIN  # the frontend only paints a note red at or above this confidence
+WRONG = settings.PITCH_WRONG_NOTE_CENTS          # a reading this far off (100 cents) is a wrong note (red)
 
 
 def midi(f):
@@ -27,7 +43,7 @@ def name(m):
     return f"{NOTES[m % 12]}{m // 12 - 1}"
 
 
-path = os.getenv("MAISTRO_DB_PATH") or "/app/backend/data/maistro.db"
+path = os.getenv("MAISTRO_DB_PATH") or str(settings.DB_PATH)
 if not os.path.exists(path):
     found = glob.glob("/app/backend/data/*.db")
     path = found[0] if found else path
@@ -74,7 +90,7 @@ for b in sorted(buckets):
     idx = Counter(idxs).most_common(1)[0][0] if idxs else None
     cents = [r["cent_diff"] for r in fr if r["cent_diff"] is not None]
     conf = statistics.mean(r["confidence"] for r in fr)
-    red = sum(1 for r in fr if r["confidence"] >= RED_CONF and r["cent_diff"] is not None and abs(r["cent_diff"]) > TOL)
+    red = sum(1 for r in fr if r["confidence"] >= RED_CONF and r["cent_diff"] is not None and abs(r["cent_diff"]) > WRONG)
     if e is not None:
         offs.append(h - e)
         if h == e:

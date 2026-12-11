@@ -1,18 +1,50 @@
 /**
- * Mirrors backend/settings.py's PITCH_TOLERANCE_CENTS and
- * PITCH_WRONG_NOTE_CENTS, and Controls.jsx's own
- * NOTE_VERDICT_CONFIDENCE_MIN (the live on-score marking gate -- see
- * backend/settings.py's "The four confidence/frame-count thresholds"
- * comment for how this relates to the other two, backend-only
- * confidence gates). These three values are NOT owned here -- this
- * module exists so the presentation layer (PitchMeter, the live
- * status region, the score glyph overlay) can read the SAME numbers
- * display logic already depends on, instead of each guessing its own
- * copy. Changing any of these three values is a verdict-logic change,
- * not a presentation one -- do that in backend/settings.py (the cent
- * thresholds) or here (NOTE_VERDICT_CONFIDENCE_MIN, since it has no
- * backend equivalent), never by editing a display component.
+ * The per-note verdict thresholds. They are owned by backend/settings.py
+ * (PITCH_TOLERANCE_CENTS, PITCH_WRONG_NOTE_CENTS, NOTE_VERDICT_CONFIDENCE_MIN,
+ * NOTE_VERDICT_CONSECUTIVE_WRONG, NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE -- see
+ * the "Per-note verdict" comment there), which also scores the practice
+ * result with them. The values below are only defaults until a session
+ * starts: the session-start response carries the backend's values in
+ * config.verdict_thresholds, and Controls.jsx passes them to
+ * applyVerdictThresholds. They are `let` exports, so every importer (the
+ * live marking in Controls.jsx, PitchMeter, the live status region,
+ * useAutoFinish) reads the updated value through the ES module live binding.
+ * Change a value in backend/settings.py (or its env var), never here or in a
+ * display component.
  */
-export const PITCH_TOLERANCE_CENTS = 50;
-export const PITCH_WRONG_NOTE_CENTS = 100;
-export const NOTE_VERDICT_CONFIDENCE_MIN = 0.7;
+export let PITCH_TOLERANCE_CENTS = 50;
+export let PITCH_WRONG_NOTE_CENTS = 100;
+export let NOTE_VERDICT_CONFIDENCE_MIN = 0.7;
+export let NOTE_VERDICT_CONSECUTIVE_WRONG = 2;
+export let NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE = 2;
+
+function finiteOr(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? value
+    : fallback;
+}
+
+export function applyVerdictThresholds(thresholds) {
+  if (!thresholds) return;
+
+  PITCH_TOLERANCE_CENTS = finiteOr(
+    thresholds.pitch_tolerance_cents,
+    PITCH_TOLERANCE_CENTS,
+  );
+  PITCH_WRONG_NOTE_CENTS = finiteOr(
+    thresholds.pitch_wrong_note_cents,
+    PITCH_WRONG_NOTE_CENTS,
+  );
+  NOTE_VERDICT_CONFIDENCE_MIN = finiteOr(
+    thresholds.note_verdict_confidence_min,
+    NOTE_VERDICT_CONFIDENCE_MIN,
+  );
+  NOTE_VERDICT_CONSECUTIVE_WRONG = finiteOr(
+    thresholds.note_verdict_consecutive_wrong,
+    NOTE_VERDICT_CONSECUTIVE_WRONG,
+  );
+  NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE = finiteOr(
+    thresholds.note_verdict_consecutive_out_of_tune,
+    NOTE_VERDICT_CONSECUTIVE_OUT_OF_TUNE,
+  );
+}

@@ -478,6 +478,16 @@ body {
      verdict mark without dropping below the floor a graphical object
      needs to be found at all. */
   --note-uncertain-stroke: 118 124 136;
+  /* Missed (nothing heard while the note was due -- painted only after the
+     session). Also a hue-less grey for the same reason as uncertain (it is
+     not a pitch verdict, so it must not borrow red/amber/blue/green), and so
+     the same in every color-vision mode. Deliberately much darker than the
+     uncertain grey -- slate-600, 7.58:1 on the white score canvas vs.
+     uncertain's 4.19:1 -- and it never relies on colour alone: the notehead
+     is drawn hollow and a ring glyph sits above it (see the rules below).
+     The score canvas is white in every theme, so light/dark theme does not
+     change how it reads. */
+  --note-missed-stroke: 71 85 105;
 }
 
 [data-color-vision="colorblind-safe"] {
@@ -537,6 +547,19 @@ body {
   stroke-dasharray: 2 2;
 }
 
+/* Missed: nothing was heard while the note was due (backend db.py missed_notes) --
+   painted only after the session, from the final verdicts (Controls.jsx
+   reconcileNoteVerdicts). A different problem from a wrong note (timing, not pitch),
+   so it must not look like one: the notehead is drawn HOLLOW (fill removed, solid grey
+   outline) -- a shape cue, distinct from uncertain's pale fill + dashed outline and
+   from wrong/out-of-tune's filled ink -- and a ring glyph is shown above it in every
+   color-vision mode (see .glyph-ring below), so colour is never the only signal. */
+[data-verdict="missed"] path {
+  fill-opacity: 0;
+  stroke: rgb(var(--note-missed-stroke));
+  stroke-width: 1.25px;
+}
+
 /* Shape glyphs: a × for a wrong note, a triangle for out-of-tune --
    pointing up for sharp/high, down for flat/low (same polygon,
    flipped via CSS, not a second shape) — see ScoreViewer.jsx
@@ -574,12 +597,23 @@ body {
   transform: scaleY(-1);
 }
 
+/* The missed ring is the exception to "colorblind-safe mode only": its grey ink sits
+   close to the uncertain grey in every mode, so the shape is needed everywhere. It is
+   only ever painted after a session, so it adds nothing to the live view. */
+.maistro-glyph[data-verdict="missed"] .glyph-ring {
+  display: block;
+}
+
 .glyph-x {
   stroke: rgb(var(--note-wrong-stroke));
 }
 
 .glyph-triangle {
   fill: rgb(var(--note-out-of-tune-stroke));
+}
+
+.glyph-ring {
+  stroke: rgb(var(--note-missed-stroke));
 }
 
 /* ============================================================
